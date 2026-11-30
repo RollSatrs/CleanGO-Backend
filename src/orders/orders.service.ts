@@ -858,7 +858,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const photos=input.photos??[];
     if(!Array.isArray(photos)||photos.length>3)throw new BadRequestException("Не больше 3 фотографий");
     for(const photo of photos){
-      if(typeof photo!=="string"||photo.length>420000||!/^data:image\\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
+      if(typeof photo!=="string"||photo.length>420000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
       const bytes=Buffer.from(photo.slice(23),"base64");
       if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректная фотография");
     }
