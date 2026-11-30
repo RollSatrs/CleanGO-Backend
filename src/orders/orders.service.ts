@@ -597,10 +597,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const [current]=await db.select({inspectionMethod:orders.inspectionMethod}).from(orders)
       .where(and(eq(orders.id,orderId),eq(orders.cleanerId,cleanerId),eq(orders.status,"in_progress"))).limit(1);
     if(!current) throw new ConflictException("Завершить можно только свою выполняемую уборку");
-    if(current.inspectionMethod==="photos" && (photos.length<3 || photos.length>5))
-      throw new BadRequestException("Для дистанционной проверки нужны 3–5 фотографий");
-    if(current.inspectionMethod==="personal" && photos.length>5)
-      throw new BadRequestException("Не больше 5 фотографий");
+    if(photos.length<3 || photos.length>5)
+      throw new BadRequestException("Для завершения уборки нужны 3–5 фотографий результата");
     const submitted = await db.transaction(async tx => {
       const [updated] = await tx.update(orders)
         .set({ status: "pending_confirmation", completionPhotos:photos, completionSubmittedAt:new Date() })
@@ -685,10 +683,12 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       area: orders.area,
       price: orders.price,
       approximateArea: orders.areaHint,
+      distanceKm: sql<number|null>`CASE WHEN ${orders.latitude} IS NULL OR ${orders.longitude} IS NULL OR ${cleanerProfiles.latitude} IS NULL OR ${cleanerProfiles.longitude} IS NULL THEN NULL ELSE greatest(0.5,round((6371 * acos(least(1.0,greatest(-1.0,sin(radians(${orders.latitude}::double precision))*sin(radians(${cleanerProfiles.latitude}::double precision))+cos(radians(${orders.latitude}::double precision))*cos(radians(${cleanerProfiles.latitude}::double precision))*cos(radians((${orders.longitude}::double precision)-(${cleanerProfiles.longitude}::double precision)))))) * 2)::numeric)/2)::float END`,
       createdAt: orders.createdAt,
     })
       .from(orderOffers)
       .innerJoin(orders, eq(orderOffers.orderId, orders.id))
+      .innerJoin(cleanerProfiles, eq(cleanerProfiles.userId, orderOffers.cleanerId))
       .where(and(
         eq(orderOffers.cleanerId, cleanerId),
         eq(orderOffers.status, "offered"),
