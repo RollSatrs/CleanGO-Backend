@@ -810,6 +810,10 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(input.requestId){const [previous]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.id,input.requestId),eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),inArray(orderIncidents.kind,action==="release"||action==="replacement"?[action,"released"]:[action]))).limit(1);if(previous)return {status:order.status,duplicate:true,clientId:null,cleanerId:null};}
       if(order.status!==expectedStatus||!allowedException(role,order.status,action,reason))throw new ConflictException("Статус заказа изменился. Обновите данные.");
       const now=new Date();
+      if(action==="issue"&&reason.startsWith("damage_")){
+        const [existing]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),inArray(orderIncidents.reason,["damage_review","damage_partial","damage_full"]),inArray(orderIncidents.supportStatus,["open","in_review"]))).limit(1);
+        if(existing)throw new ConflictException("По этому заказу уже рассматривается претензия по ущербу");
+      }
       const verifiedWait=order.cleanerId&&order.status==="arrived"?await this.lifecycleStart(tx,orderId,order.cleanerId,order.acceptedAt,"arrival_verified"):null;
       if(role==="cleaner"&&verifiedWait&&action==="wait")return {status:order.status,waitStartedAt:verifiedWait,duplicate:true,clientId:null,cleanerId:null};
       if(role==="cleaner"&&verifiedWait&&needsWait(reason))throw new ConflictException("Ожидание уже идёт. Через 30 минут заказ завершится автоматически.");
@@ -842,6 +846,35 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     return {status:result.status,waitStartedAt:"waitStartedAt" in result?result.waitStartedAt:undefined};
   }
 
+  // Only the cleaner assigned to this order can submit evidence to its specific claim.
+  async damageCase(orderId:string,cleanerId:string){
+    const [claim]=await db.select({id:orderIncidents.id,status:orderIncidents.supportStatus,reason:orderIncidents.reason,createdAt:orderIncidents.createdAt}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.cleanerId,cleanerId),eq(orders.cleanerId,cleanerId),eq(orderIncidents.actorRole,"client"),eq(orderIncidents.kind,"issue"),inArray(orderIncidents.reason,["damage_review","damage_partial","damage_full"]))).orderBy(desc(orderIncidents.createdAt)).limit(1);
+    if(!claim)return null;
+    const evidence=await db.select({id:orderIncidents.id,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,cleanerId),eq(orderIncidents.kind,"damage_evidence"),eq(orderIncidents.reason,claim.id))).limit(1);
+    return {...claim,submitted:evidence.length>0};
+  }
+  async submitDamageEvidence(orderId:string,cleanerId:string,input:{caseId:string;comment:string;photos?:string[]}){
+    if(!input||typeof input.caseId!=="string"||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.caseId)||typeof input.comment!=="string"||!input.comment.trim()||input.comment.length>1000)throw new BadRequestException("Опишите обстоятельства");
+    const photos=input.photos??[];
+    if(!Array.isArray(photos)||photos.length>3)throw new BadRequestException("Не больше 3 фотографий");
+    for(const photo of photos){
+      if(typeof photo!=="string"||photo.length>420000||!/^data:image\\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
+      const bytes=Buffer.from(photo.slice(23),"base64");
+      if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректная фотография");
+    }
+    return db.transaction(async tx=>{
+      const [claim]=await tx.select().from(orderIncidents).where(and(eq(orderIncidents.id,input.caseId),eq(orderIncidents.orderId,orderId),eq(orderIncidents.cleanerId,cleanerId),eq(orderIncidents.actorRole,"client"),eq(orderIncidents.kind,"issue"),inArray(orderIncidents.reason,["damage_review","damage_partial","damage_full"]))).for("update");
+      if(!claim)throw new ConflictException("Обращение недоступно");
+      const [order]=await tx.select({id:orders.id,status:orders.status}).from(orders).where(and(eq(orders.id,orderId),eq(orders.cleanerId,cleanerId))).for("update");
+      if(!order)throw new ConflictException("Заказ недоступен");
+      const [existing]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,cleanerId),eq(orderIncidents.kind,"damage_evidence"),eq(orderIncidents.reason,claim.id))).limit(1);
+      if(existing)return {submitted:true};
+      if(!["open","in_review"].includes(claim.supportStatus??""))throw new ConflictException("Обращение уже закрыто");
+      await tx.insert(orderIncidents).values({orderId,actorId:cleanerId,actorRole:"cleaner",cleanerId,kind:"damage_evidence",reason:claim.id,comment:input.comment.trim(),photos,previousStatus:order.status});
+      await tx.insert(orderEvents).values({orderId,actorId:cleanerId,eventType:"damage_evidence_submitted"});
+      return {submitted:true};
+    });
+  }
   async getExceptionState(orderId:string,actorId:string,role:ExceptionRole){
     const [order]=await db.select({id:orders.id,userId:orders.userId,cleanerId:orders.cleanerId,acceptedAt:orders.acceptedAt,status:orders.status}).from(orders).where(eq(orders.id,orderId)).limit(1);
     if(!order||(role==="client"?order.userId!==actorId:order.cleanerId!==actorId))throw new ConflictException("Заказ недоступен");

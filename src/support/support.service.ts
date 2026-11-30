@@ -21,7 +21,9 @@ export class SupportService {
    const [item]=await db.select({...listing,actorRole:orderIncidents.actorRole,assignedTo:orderIncidents.supportAssignedTo,actorId:orderIncidents.actorId,previousStatus:orderIncidents.previousStatus,photos:orderIncidents.photos,orderStatus:orders.status,reviewText:orders.reviewText,rating:orders.rating,reviewVisibility:orders.reviewVisibility}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
    if(!item)throw new NotFoundException("Обращение не найдено");
    const audit=await db.select({id:supportAudit.id,action:supportAudit.action,note:supportAudit.note,createdAt:supportAudit.createdAt}).from(supportAudit).where(eq(supportAudit.incidentId,id)).orderBy(desc(supportAudit.createdAt)).limit(100);
-   return {...item,audit};
+   const evidence=await db.select({id:orderIncidents.id,comment:orderIncidents.comment,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"damage_evidence"),eq(orderIncidents.reason,id))).orderBy(desc(orderIncidents.createdAt)).limit(5);
+   const snapshots=await db.select({id:orderIncidents.id,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"reclean_snapshot"),eq(orderIncidents.reason,id))).limit(5);
+   return {...item,audit,evidence,snapshots};
  }
  async overview(){
    const [u]=await db.select({total:count(),clients:sql<number>`count(*) FILTER (WHERE ${users.role}='client')::int`,cleaners:sql<number>`count(*) FILTER (WHERE ${users.role}='cleaner')::int`}).from(users);
@@ -59,7 +61,7 @@ export class SupportService {
        if(order.status!=="disputed"||incident.reason!=="quality"||incident.previousStatus!=="pending_confirmation"||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
        const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
        if(other)throw new ConflictException("У клинера есть другой активный заказ");
-       await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_snapshot",reason:"quality",previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Первоначальный фотоотчёт сохранён перед согласованной доработкой"});
+       await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_snapshot",reason:incident.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Первоначальный фотоотчёт сохранён перед согласованной доработкой"});
        await tx.update(orders).set({status:"in_progress",completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
        await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:"reclean_started"});
        for(const recipient of [order.userId,order.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean:"+incident.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"reclean_started",message:"Поддержка согласовала исправление недостатков в том же заказе. После доработки потребуется новый фотоотчёт."}).onConflictDoNothing();
@@ -80,6 +82,7 @@ export class SupportService {
      }
      await tx.update(orderIncidents).set({supportStatus:resolved?"resolved":"in_review",supportAssignedTo:actorId,supportUpdatedAt:now,...(response?{supportResponse:response}:{}),...(resolved?{supportResolvedAt:now}:{})}).where(eq(orderIncidents.id,id));
      await tx.insert(supportAudit).values({incidentId:id,actorId,action,note:response});
+     if(incident.reason.startsWith("damage_")&&incident.cleanerId&&incident.cleanerId!==incident.actorId&&action!=="claim")await tx.insert(notificationOutbox).values({dedupeKey:"damage-support:"+id+":"+now.toISOString(),recipientId:incident.cleanerId,orderId:order.id,kind:"damage_support_update",message:"Поддержка обновила претензию по ущербу. Проверьте заказ в истории CleanGo."}).onConflictDoNothing();
      await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:resolved?"support_case_resolved":"support_case_updated"});
    });
    return this.detail(id);

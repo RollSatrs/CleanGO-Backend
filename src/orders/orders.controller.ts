@@ -158,6 +158,18 @@ export class OrdersController {
     return this.ordersService.cancelByClient(id, user.id);
   }
 
+  @Get(":id/damage-case")
+  async damageCase(@Param("id",ParseUUIDPipe) id:string,@Req() request:Request){
+    const user=(request as AuthenticatedRequest).user;
+    if(user.role!=="cleaner"||!user.phoneVerifiedAt)throw new ForbiddenException("Требуется подтверждённый клинер");
+    return (await this.ordersService.damageCase(id,user.id))??{id:null};
+  }
+  @Post(":id/damage-case")
+  async damageEvidence(@Param("id",ParseUUIDPipe) id:string,@Req() request:Request,@Body() body:{caseId:string;comment:string;photos?:string[]}){
+    const user=(request as AuthenticatedRequest).user;
+    if(user.role!=="cleaner"||!user.phoneVerifiedAt)throw new ForbiddenException("Требуется подтверждённый клинер");
+    return this.ordersService.submitDamageEvidence(id,user.id,body);
+  }
   @Get(":id/exception")
   async exceptionState(@Param("id",ParseUUIDPipe) id:string,@Req() request:Request){
     const user=(request as AuthenticatedRequest).user;

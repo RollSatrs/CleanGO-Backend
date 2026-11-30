@@ -18,6 +18,14 @@ describe("order exception rules",()=>{
   expect(allowedException("cleaner","in_progress","issue","unsafe")).toBe(true);
   expect(allowedException("client","arrived","issue","client_absent")).toBe(false);
  });
+ it("scopes damage claims and GPS support to eligible roles and states",()=>{
+  expect(allowedException("client","completed","issue","damage_partial")).toBe(true);
+  expect(allowedException("client","pending_confirmation","issue","damage_full")).toBe(true);
+  expect(allowedException("client","accepted","issue","damage_review")).toBe(false);
+  expect(allowedException("cleaner","in_progress","issue","damage_full")).toBe(false);
+  expect(allowedException("cleaner","en_route","issue","arrival_unverified")).toBe(true);
+  expect(allowedException("client","en_route","issue","arrival_unverified")).toBe(false);
+ });
  it("enforces ten minutes for no-show, not unsafe conditions",()=>{
   const start=new Date("2026-11-24T10:00:00Z");
   expect(needsWait("client_absent")).toBe(true);
