@@ -7,6 +7,7 @@ import { orders, orderOffers, orderEvents, cleanerProfiles, users, userAvatars, 
 import { rankCandidates, selectOfferBatch, type MatchingCandidate } from "./matching-engine.js";
 import { locationIsFresh, availabilityStatus, availabilityExpiresAt, type AvailabilityHours } from "./cleaner-availability.js";
 
+import {checkArrival,deadlineReached,DEPARTURE_MS,DEPARTURE_REMINDER_MS,FREE_WAIT_MS,MAX_WAIT_MS} from "./lifecycle-rules.js";
 import { isSupportCase } from "../support/support-rules.js";
 import { validRating, normalizedReview, matchingRating, reviewReportReasons } from "./review-rules.js";
 import { publicReputation } from "./reputation.js";
@@ -39,6 +40,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       const pending = await db.select({ id: orders.id }).from(orders)
         .where(and(eq(orders.status, "pending"), isNull(orders.cleanerId)))
         .orderBy(orders.createdAt).limit(50);
+      await this.processLifecycleQueue();
       await this.processCompletionQueue();
       for (const order of pending) {
         try { await this.dispatchWave(order.id); }
@@ -249,6 +251,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         eventType: "order_accepted",
       });
 
+      await tx.insert(orderEvents).values({orderId,actorId:cleanerId,eventType:"departure_timer_started",createdAt:now});
       return accepted;
     });
   }
@@ -461,6 +464,10 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       }
     }
     return db.transaction(async tx=>{
+      const [locked]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
+      if(!locked||locked.cleanerId!==cleanerId||locked.status!=="accepted")throw new ConflictException("Заказ уже изменён");
+      const timer=await this.lifecycleStart(tx,orderId,cleanerId,locked.acceptedAt,"departure_timer_started");
+      if(timer&&deadlineReached(timer,DEPARTURE_MS,new Date()))throw new ConflictException("Время выезда истекло. Обновите заказы.");
       const [updated]=await tx.update(orders).set({
         status:"en_route",travelMode:mode,etaMinutes,etaCalculatedAt:etaMinutes==null?null:new Date(),
       }).where(and(eq(orders.id,orderId),eq(orders.cleanerId,cleanerId),eq(orders.status,"accepted"))).returning();
@@ -470,22 +477,69 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async markArrived(orderId: string, cleanerId: string) {
-    return this.transitionAssigned(orderId, cleanerId, "en_route", "arrived", "cleaner_arrived");
-  }
 
-  private async transitionAssigned(orderId: string, cleanerId: string, from: string, to: string, eventType: string) {
-    return db.transaction(async tx => {
-      const [updated] = await tx.update(orders).set({status:to})
-        .where(and(eq(orders.id,orderId),eq(orders.cleanerId,cleanerId),eq(orders.status,from))).returning();
-      if(!updated) throw new ConflictException("Заказ не в нужном статусе или не назначен вам");
-      await tx.insert(orderEvents).values({orderId,actorId:cleanerId,eventType});
+  // New orders only: event-backed clocks avoid retroactive expiry at deployment.
+  private async lifecycleStart(tx:Pick<typeof db,"select">,id:string,cleanerId:string,acceptedAt:Date|null,eventType:string){
+    if(!acceptedAt)return null;
+    const [event]=await tx.select({createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,cleanerId),eq(orderEvents.eventType,eventType),gte(orderEvents.createdAt,acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
+    return event?.createdAt??null;
+  }
+  async markArrived(orderId:string,cleanerId:string,input:unknown){
+    return db.transaction(async tx=>{
+      const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
+      if(!order||order.cleanerId!==cleanerId||order.status!=="en_route")throw new ConflictException("Заказ не в пути или не назначен вам");
+      if(order.latitude==null||order.longitude==null)throw new BadRequestException("У заказа нет точных координат. Обратитесь в поддержку.");
+      const result=checkArrival(input,{latitude:Number(order.latitude),longitude:Number(order.longitude)});
+      if(!result.ok)throw new BadRequestException(result.message);
+      const now=new Date();
+      const [updated]=await tx.update(orders).set({status:"arrived"}).where(eq(orders.id,orderId)).returning();
+      await tx.insert(orderEvents).values([
+        {orderId,actorId:cleanerId,eventType:"cleaner_arrived",createdAt:now},
+        {orderId,actorId:cleanerId,eventType:"arrival_verified",createdAt:now},
+        {orderId,actorId:cleanerId,eventType:"trip_location_off",createdAt:now}
+      ]);
+      if(order.userId)await tx.insert(notificationOutbox).values({dedupeKey:"arrival-wait:"+orderId+":"+now.toISOString(),recipientId:order.userId,orderId,kind:"arrival_wait",message:"Клинер прибыл. Встретьте его: первые 10 минут ожидания бесплатны, через 30 минут заказ может быть отменён. В тестовом режиме списаний нет.",expiresAt:new Date(now.getTime()+MAX_WAIT_MS)}).onConflictDoNothing();
       return updated;
     });
+  }
+  private async processLifecycleQueue(){
+    const now=new Date();
+    const due=await db.select({id:orders.id}).from(orders).where(and(inArray(orders.status,["accepted","arrived"]),sql`EXISTS (SELECT 1 FROM order_events e WHERE e.order_id=${orders.id} AND e.actor_id=${orders.cleanerId} AND e.created_at>=${orders.acceptedAt} AND (( ${orders.status}='accepted' AND e.event_type='departure_timer_started' AND e.created_at<=${new Date(now.getTime()-DEPARTURE_REMINDER_MS)} AND (e.created_at<=${new Date(now.getTime()-DEPARTURE_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='depart-reminder:'||e.id::text))) OR (${orders.status}='arrived' AND e.event_type='arrival_verified' AND e.created_at<=${new Date(now.getTime()-FREE_WAIT_MS)} AND (e.created_at<=${new Date(now.getTime()-MAX_WAIT_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='wait-reminder:'||e.id::text)))))`)).limit(50);
+    for(const {id} of due){
+      try{await db.transaction(async tx=>{
+        const [o]=await tx.select().from(orders).where(eq(orders.id,id)).for("update");
+        if(!o?.cleanerId||!o.acceptedAt||!["accepted","arrived"].includes(o.status))return;
+        const departure=o.status==="accepted";
+        const eventType=departure?"departure_timer_started":"arrival_verified";
+        const [event]=await tx.select({id:orderEvents.id,createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,o.cleanerId),eq(orderEvents.eventType,eventType),gte(orderEvents.createdAt,o.acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
+        if(!event)return;
+        const started=event.createdAt,current=new Date(),limit=departure?DEPARTURE_MS:MAX_WAIT_MS;
+        if(deadlineReached(started,limit,current)){
+          if(departure){
+            await tx.update(orders).set({status:"replacement_pending",cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null}).where(eq(orders.id,id));
+            await tx.update(orderOffers).set({status:"released",respondedAt:current}).where(and(eq(orderOffers.orderId,id),eq(orderOffers.cleanerId,o.cleanerId),eq(orderOffers.status,"accepted")));
+            await tx.insert(orderIncidents).values({orderId:id,actorId:o.cleanerId,actorRole:"cleaner",cleanerId:o.cleanerId,kind:"released",reason:"departure_timeout",previousStatus:"accepted"});
+            await tx.insert(orderEvents).values({orderId:id,eventType:"departure_timeout"});
+          }else{
+            await tx.update(orders).set({status:"cancelled"}).where(eq(orders.id,id));
+            await tx.insert(orderIncidents).values({orderId:id,actorId:o.cleanerId,actorRole:"cleaner",cleanerId:o.cleanerId,kind:"release",reason:"client_absent",previousStatus:"arrived",supportStatus:"open",supportUpdatedAt:current,comment:"Автоматическая отмена после 30 минут ожидания; факт неявки и основания компенсации подлежат проверке."});
+            await tx.insert(orderEvents).values({orderId:id,eventType:"arrival_wait_timeout"});
+          }
+          for(const recipient of [o.userId,o.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"lifecycle-timeout:"+event.id+":"+recipient,recipientId:recipient,orderId:id,kind:departure?"departure_timeout":"arrival_wait_timeout",message:departure?(recipient===o.userId?"Клинер не подтвердил выезд. Найдите другого исполнителя или отмените заказ бесплатно.":"Время выезда истекло. Заказ освобождён."):"30 минут ожидания истекли. Заказ отменён по неявке. Списаний нет; обстоятельства можно оспорить."}).onConflictDoNothing();
+        }else if(deadlineReached(started,departure?DEPARTURE_REMINDER_MS:FREE_WAIT_MS,current)){
+          const recipient=departure?o.cleanerId:o.userId;
+          if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:(departure?"depart-reminder:":"wait-reminder:")+event.id,recipientId:recipient,orderId:id,kind:departure?"departure_reminder":"waiting_reminder",message:departure?"До окончания времени выезда около 5 минут. Подтвердите выезд в CleanGo.":"Прошло 10 минут ожидания. Встретьте клинера; через 30 минут заказ отменится. Платное ожидание пока только тестовое, списаний нет.",expiresAt:new Date(started.getTime()+limit)}).onConflictDoNothing();
+        }
+      });}catch(error){this.logger.error("Lifecycle processing failed for "+id,error instanceof Error?error.stack:String(error));}
+    }
   }
 
   async startCleaning(orderId: string, cleanerId: string) {
     return db.transaction(async tx => {
+      const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
+      if(!order||order.cleanerId!==cleanerId||order.status!=="arrived")throw new ConflictException("Заказ уже изменён");
+      const timer=await this.lifecycleStart(tx,orderId,cleanerId,order.acceptedAt,"arrival_verified");
+      if(timer&&deadlineReached(timer,MAX_WAIT_MS,new Date()))throw new ConflictException("Время ожидания истекло. Обновите заказы.");
       const [updated] = await tx.update(orders)
         .set({ status: "in_progress" })
         .where(and(eq(orders.id, orderId), eq(orders.cleanerId, cleanerId), eq(orders.status, "arrived")))
@@ -601,7 +655,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException("Для завершения уборки нужны 3–5 фотографий результата");
     const submitted = await db.transaction(async tx => {
       const [updated] = await tx.update(orders)
-        .set({ status: "pending_confirmation", completionPhotos:photos, completionSubmittedAt:new Date() })
+        .set({ status: "pending_confirmation", completionPhotos:photos, completionSubmittedAt:new Date(),completionReminderAt:null,completionEscalatedAt:null })
         .where(and(eq(orders.id, orderId), eq(orders.cleanerId, cleanerId), eq(orders.status, "in_progress"),eq(orders.inspectionMethod,current.inspectionMethod)))
         .returning();
       if (!updated) throw new ConflictException("Завершить можно только свою выполняемую уборку");
@@ -745,7 +799,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(typeof photo!=="string"||photo.length>420000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
       const bytes=Buffer.from(photo.slice(23),"base64");if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректная фотография");
     }
-    if(reason==="other"&&!comment)throw new BadRequestException("Опишите причину");
+    if(["other","damage_partial","damage_full","damage_review","arrival_unverified"].includes(reason)&&!comment)throw new BadRequestException("Опишите причину");
     const result=await db.transaction(async tx=>{
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
       if(!order||(role==="client"?order.userId!==actorId:order.cleanerId!==actorId)){
@@ -756,6 +810,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(input.requestId){const [previous]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.id,input.requestId),eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),inArray(orderIncidents.kind,action==="release"||action==="replacement"?[action,"released"]:[action]))).limit(1);if(previous)return {status:order.status,duplicate:true,clientId:null,cleanerId:null};}
       if(order.status!==expectedStatus||!allowedException(role,order.status,action,reason))throw new ConflictException("Статус заказа изменился. Обновите данные.");
       const now=new Date();
+      const verifiedWait=order.cleanerId&&order.status==="arrived"?await this.lifecycleStart(tx,orderId,order.cleanerId,order.acceptedAt,"arrival_verified"):null;
+      if(role==="cleaner"&&verifiedWait&&action==="wait")return {status:order.status,waitStartedAt:verifiedWait,duplicate:true,clientId:null,cleanerId:null};
+      if(role==="cleaner"&&verifiedWait&&needsWait(reason))throw new ConflictException("Ожидание уже идёт. Через 30 минут заказ завершится автоматически.");
       if(role==="cleaner"&&(action==="wait"||needsWait(reason))){
         const [wait]=await tx.select({createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),eq(orderIncidents.kind,"wait"),gte(orderIncidents.createdAt,order.acceptedAt??order.createdAt))).orderBy(desc(orderIncidents.createdAt)).limit(1);
         if(action==="wait"&&wait)return {status:order.status,waitStartedAt:wait.createdAt,duplicate:true,clientId:null,cleanerId:null};
@@ -789,7 +846,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const [order]=await db.select({id:orders.id,userId:orders.userId,cleanerId:orders.cleanerId,acceptedAt:orders.acceptedAt,status:orders.status}).from(orders).where(eq(orders.id,orderId)).limit(1);
     if(!order||(role==="client"?order.userId!==actorId:order.cleanerId!==actorId))throw new ConflictException("Заказ недоступен");
     const [wait]=role==="cleaner"&&order.acceptedAt?await db.select({createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),eq(orderIncidents.kind,"wait"),gte(orderIncidents.createdAt,order.acceptedAt))).orderBy(desc(orderIncidents.createdAt)).limit(1):[];
-    return {status:order.status,waitStartedAt:wait?.createdAt??null};
+    const departure=order.cleanerId&&order.status==="accepted"?await this.lifecycleStart(db,orderId,order.cleanerId,order.acceptedAt,"departure_timer_started"):null;
+    const arrival=order.cleanerId&&order.status==="arrived"?await this.lifecycleStart(db,orderId,order.cleanerId,order.acceptedAt,"arrival_verified"):null;
+    return {status:order.status,serverNow:new Date(),departureDeadline:departure?new Date(departure.getTime()+DEPARTURE_MS):null,arrivalVerifiedAt:arrival,waitStartedAt:arrival??wait?.createdAt??null};
   }
 
   async findMinePage(userId: string, section: ClientHistorySection, page: number) {

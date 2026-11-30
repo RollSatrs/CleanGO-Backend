@@ -266,10 +266,10 @@ export class OrdersController {
   }
 
   @Patch(":id/arrived")
-  async markArrived(@Param("id") id: string, @Req() request: Request) {
+  async markArrived(@Param("id",ParseUUIDPipe) id: string, @Req() request: Request,@Body() body:unknown) {
     const user = (request as AuthenticatedRequest).user;
     if (user.role !== "cleaner" || !user.phoneVerifiedAt) throw new ForbiddenException("Требуется подтверждённый клинер");
-    return this.ordersService.markArrived(id, user.id);
+    return this.ordersService.markArrived(id, user.id,body);
   }
 
   @Patch(":id/start")

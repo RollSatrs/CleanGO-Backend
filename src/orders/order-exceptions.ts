@@ -1,10 +1,12 @@
 export const exceptionActions=["cancel","release","replacement","issue","wait"] as const;
 export type ExceptionAction=typeof exceptionActions[number];
 export type ExceptionRole="client"|"cleaner";
-export const exceptionReasons=["changed_plans","wrong_address","cleaner_delay","cleaner_unreachable","client_absent","client_unreachable","unsafe","illness","equipment","quality","other"] as const;
+export const exceptionReasons=["changed_plans","wrong_address","cleaner_delay","cleaner_unreachable","client_absent","client_unreachable","unsafe","illness","equipment","quality","damage_partial","damage_full","damage_review","arrival_unverified","other"] as const;
 export const WAIT_MS=10*60_000;
 export function allowedException(role:ExceptionRole,status:string,action:ExceptionAction,reason:string){
   if(action==="wait"&&reason!=="client_absent")return false;
+  if(["damage_partial","damage_full","damage_review"].includes(reason))return role==="client"&&action==="issue"&&["in_progress","pending_confirmation","completed"].includes(status);
+  if(reason==="arrival_unverified")return role==="cleaner"&&action==="issue"&&status==="en_route";
   if(role==="client"&&["client_absent","client_unreachable","illness","equipment"].includes(reason))return false;
   if(role==="cleaner"&&["cleaner_delay","cleaner_unreachable","quality","changed_plans"].includes(reason))return false;
   if(action==="replacement"&&!(status==="replacement_pending"&&reason==="changed_plans")&&!["cleaner_delay","cleaner_unreachable","other"].includes(reason))return false;

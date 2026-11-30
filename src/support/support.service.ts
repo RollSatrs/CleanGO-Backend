@@ -1,7 +1,7 @@
 import {BadRequestException,ConflictException,Injectable,NotFoundException} from "@nestjs/common";
 import {and,desc,eq,isNotNull,sql,count,inArray} from "drizzle-orm";
 import {db} from "../db/index.js";
-import {orders,orderIncidents,supportAudit,orderEvents,users,cleanerProfiles} from "../db/schema.js";
+import {orders,orderIncidents,supportAudit,orderEvents,users,cleanerProfiles,notificationOutbox} from "../db/schema.js";
 import {supportActions,type SupportAction} from "./support-rules.js";
 
 const listing={id:orderIncidents.id,orderId:orderIncidents.orderId,kind:orderIncidents.kind,reason:orderIncidents.reason,comment:orderIncidents.comment,status:orderIncidents.supportStatus,response:orderIncidents.supportResponse,createdAt:orderIncidents.createdAt,updatedAt:orderIncidents.supportUpdatedAt};
@@ -46,7 +46,7 @@ export class SupportService {
      if(incident.supportStatus==="resolved")throw new ConflictException("Обращение уже закрыто");
      if(incident.supportAssignedTo&&incident.supportAssignedTo!==actorId)throw new ConflictException("Обращение уже назначено другому сотруднику");
      // Serialize resuming an assignment with the normal cleaner acceptance path.
-     if(action==="resume_disputed"&&incident.cleanerId){await tx.select({id:cleanerProfiles.userId}).from(cleanerProfiles).where(eq(cleanerProfiles.userId,incident.cleanerId)).for("update");}
+     if((action==="resume_disputed"||action==="reclean_disputed")&&incident.cleanerId){await tx.select({id:cleanerProfiles.userId}).from(cleanerProfiles).where(eq(cleanerProfiles.userId,incident.cleanerId)).for("update");}
      const [order]=await tx.select().from(orders).where(eq(orders.id,incident.orderId)).for("update");
      if(!order)throw new NotFoundException("Заказ не найден");
      const now=new Date();
@@ -55,6 +55,15 @@ export class SupportService {
        if(incident.kind!=="review_report"||order.rating==null||order.status!=="completed")throw new ConflictException("Нет отзыва для модерации");
        await tx.update(orders).set({reviewVisibility:action==="hide_review"?"hidden":"published"}).where(eq(orders.id,order.id));
        resolved=true;
+     }else if(action==="reclean_disputed"){
+       if(order.status!=="disputed"||incident.reason!=="quality"||incident.previousStatus!=="pending_confirmation"||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
+       const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
+       if(other)throw new ConflictException("У клинера есть другой активный заказ");
+       await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_snapshot",reason:"quality",previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Первоначальный фотоотчёт сохранён перед согласованной доработкой"});
+       await tx.update(orders).set({status:"in_progress",completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
+       await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:"reclean_started"});
+       for(const recipient of [order.userId,order.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean:"+incident.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"reclean_started",message:"Поддержка согласовала исправление недостатков в том же заказе. После доработки потребуется новый фотоотчёт."}).onConflictDoNothing();
+       resolved=true;
      }else if(action==="cancel_disputed"||action==="resume_disputed"){
        if(order.status!=="disputed"||incident.kind==="review_report")throw new ConflictException("Заказ уже не в споре");
        if(action==="resume_disputed"){
@@ -62,7 +71,7 @@ export class SupportService {
          const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
          if(other&&incident.previousStatus!=="pending_confirmation")throw new ConflictException("У клинера есть другой активный заказ");
        }
-       await tx.update(orders).set({status:action==="cancel_disputed"?"cancelled":incident.previousStatus,...(action==="resume_disputed"?{completionIssueAt:null}:{})}).where(eq(orders.id,order.id));
+       await tx.update(orders).set({status:action==="cancel_disputed"?"cancelled":incident.previousStatus==="arrived"?"en_route":incident.previousStatus,...(action==="resume_disputed"?{completionIssueAt:null}:{})}).where(eq(orders.id,order.id));
        await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:action==="cancel_disputed"?"order_cancelled":"support_order_resumed"});
        resolved=true;
      }else if(action==="resolve"){
