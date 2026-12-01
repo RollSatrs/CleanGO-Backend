@@ -252,6 +252,10 @@ export class OrdersController {
     return item;
   }
 
+  @Get("cleaner/reclean-requests")
+  async recleanRequests(@Req() request:Request){const user=(request as AuthenticatedRequest).user;if(user.role!=="cleaner"||!user.phoneVerifiedAt)throw new ForbiddenException("Требуется клинер");return this.ordersService.recleanRequests(user.id);}
+  @Patch("cleaner/reclean-requests/:id")
+  async answerReclean(@Param("id",ParseUUIDPipe) id:string,@Req() request:Request,@Body() body:{accept?:unknown}){const user=(request as AuthenticatedRequest).user;if(user.role!=="cleaner"||!user.phoneVerifiedAt)throw new ForbiddenException("Требуется клинер");if(typeof body?.accept!=="boolean")throw new BadRequestException("Укажите решение");return this.ordersService.answerReclean(id,user.id,body.accept);}
   @Get("cleaner/jobs")
   async findCleanerJobs(@Req() request: Request) {
     const user = (request as AuthenticatedRequest).user;
@@ -284,6 +288,8 @@ export class OrdersController {
     return this.ordersService.markArrived(id, user.id,body);
   }
 
+  @Patch(":id/meeting")
+  async meeting(@Param("id",ParseUUIDPipe) id:string,@Req() request:Request){const user=(request as AuthenticatedRequest).user;if(user.role!=="client"||!user.phoneVerifiedAt)throw new ForbiddenException("Требуется подтверждённый клиент");return this.ordersService.confirmMeeting(id,user.id);}
   @Patch(":id/start")
   async startCleaning(@Param("id") id: string, @Req() request: Request) {
     const user = (request as AuthenticatedRequest).user;

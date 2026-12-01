@@ -59,13 +59,11 @@ export class SupportService {
        resolved=true;
      }else if(action==="reclean_disputed"){
        if(order.status!=="disputed"||incident.reason!=="quality"||incident.previousStatus!=="pending_confirmation"||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
-       const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
-       if(other)throw new ConflictException("У клинера есть другой активный заказ");
-       await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_snapshot",reason:incident.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Первоначальный фотоотчёт сохранён перед согласованной доработкой"});
-       await tx.update(orders).set({status:"in_progress",completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
-       await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:"reclean_started"});
-       for(const recipient of [order.userId,order.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean:"+incident.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"reclean_started",message:"Поддержка согласовала исправление недостатков в том же заказе. После доработки потребуется новый фотоотчёт."}).onConflictDoNothing();
-       resolved=true;
+       const [pending]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_request"),eq(orderIncidents.reason,id))).limit(1);
+       if(pending)throw new ConflictException("Предложение повторной уборки уже отправлено");
+       const [request]=await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_request",reason:id,previousStatus:"disputed",comment:response}).returning({id:orderIncidents.id});
+       await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:"reclean_requested"});
+       for(const recipient of [order.userId,order.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean-request:"+request.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"reclean_requested",message:recipient===order.cleanerId?"Поддержка предложила бесплатную повторную уборку. Откройте «Мои заказы» и примите её, когда будете свободны.":"Поддержка предложила повторную уборку. Ожидаем подтверждения свободного клинера. Повторной оплаты нет."}).onConflictDoNothing();
      }else if(action==="cancel_disputed"||action==="resume_disputed"){
        if(order.status!=="disputed"||incident.kind==="review_report")throw new ConflictException("Заказ уже не в споре");
        if(action==="resume_disputed"){
@@ -73,6 +71,7 @@ export class SupportService {
          const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
          if(other&&incident.previousStatus!=="pending_confirmation")throw new ConflictException("У клинера есть другой активный заказ");
        }
+       await tx.update(orderIncidents).set({kind:"reclean_withdrawn"}).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_request"),eq(orderIncidents.reason,id)));
        await tx.update(orders).set({status:action==="cancel_disputed"?"cancelled":incident.previousStatus==="arrived"?"en_route":incident.previousStatus,...(action==="resume_disputed"?{completionIssueAt:null}:{})}).where(eq(orders.id,order.id));
        await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:action==="cancel_disputed"?"order_cancelled":"support_order_resumed"});
        resolved=true;

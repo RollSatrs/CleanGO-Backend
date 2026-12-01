@@ -3,7 +3,7 @@ import { Injectable, ConflictException, BadRequestException, Logger, OnModuleIni
 import { eq, desc, and, isNull, gt, gte, lte, sql, inArray, notInArray, count, or } from "drizzle-orm";
 
 import { db } from "../db/index.js";
-import { orders, orderOffers, orderEvents, cleanerProfiles, users, userAvatars, orderIncidents, notificationOutbox } from "../db/schema.js";
+import { orders, orderOffers, orderEvents, cleanerProfiles, users, userAvatars, orderIncidents, notificationOutbox, supportAudit } from "../db/schema.js";
 import { rankCandidates, selectOfferBatch, type MatchingCandidate } from "./matching-engine.js";
 import { locationIsFresh, availabilityStatus, availabilityExpiresAt, type AvailabilityHours } from "./cleaner-availability.js";
 
@@ -485,6 +485,24 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const [event]=await tx.select({createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,cleanerId),eq(orderEvents.eventType,eventType),gte(orderEvents.createdAt,acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
     return event?.createdAt??null;
   }
+  private async meetingAt(tx:Pick<typeof db,"select">,order:{id:string;userId:string|null;cleanerId:string|null;acceptedAt:Date|null},arrival:Date|null){
+    if(!order.userId||!order.cleanerId)return null;
+    return this.lifecycleStart(tx,order.id,order.userId,arrival??order.acceptedAt,"client_met_cleaner");
+  }
+  async confirmMeeting(orderId:string,clientId:string){
+    return db.transaction(async tx=>{
+      const [o]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
+      if(!o||o.userId!==clientId||o.status!=="arrived"||!o.cleanerId)throw new ConflictException("Подтверждение доступно только после прибытия клинера");
+      const arrival=await this.lifecycleStart(tx,o.id,o.cleanerId,o.acceptedAt,"arrival_verified");
+      const existing=await this.meetingAt(tx,o,arrival);
+      if(existing)return {meetingConfirmedAt:existing};
+      const now=new Date();
+      if(arrival&&deadlineReached(arrival,MAX_WAIT_MS,now))throw new ConflictException("Срок ожидания истёк. Обратитесь в поддержку.");
+      await tx.insert(orderEvents).values({orderId,actorId:clientId,eventType:"client_met_cleaner",createdAt:now});
+      await tx.insert(notificationOutbox).values({dedupeKey:"meeting:"+orderId+":"+now.toISOString(),recipientId:o.cleanerId,orderId,kind:"client_met_cleaner",message:"Клиент подтвердил встречу. Ожидание остановлено. Подготовьтесь и нажмите «Начать уборку»."}).onConflictDoNothing();
+      return {meetingConfirmedAt:now};
+    });
+  }
   async markArrived(orderId:string,cleanerId:string,input:unknown){
     return db.transaction(async tx=>{
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
@@ -513,7 +531,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   }
   private async processLifecycleQueue(){
     const now=new Date();
-    const due=await db.select({id:orders.id}).from(orders).where(and(inArray(orders.status,["accepted","arrived"]),sql`EXISTS (SELECT 1 FROM order_events e WHERE e.order_id=${orders.id} AND e.actor_id=${orders.cleanerId} AND e.created_at>=${orders.acceptedAt} AND (( ${orders.status}='accepted' AND e.event_type='departure_timer_started' AND e.created_at<=${new Date(now.getTime()-DEPARTURE_REMINDER_MS)} AND (e.created_at<=${new Date(now.getTime()-DEPARTURE_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='depart-reminder:'||e.id::text))) OR (${orders.status}='arrived' AND e.event_type='arrival_verified' AND e.created_at<=${new Date(now.getTime()-FREE_WAIT_MS)} AND (e.created_at<=${new Date(now.getTime()-MAX_WAIT_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='wait-reminder:'||e.id::text)))))`)).limit(50);
+    await this.processMeetingReminders(now);
+    const due=await db.select({id:orders.id}).from(orders).where(and(inArray(orders.status,["accepted","arrived"]),sql`EXISTS (SELECT 1 FROM order_events e WHERE e.order_id=${orders.id} AND e.actor_id=${orders.cleanerId} AND e.created_at>=${orders.acceptedAt} AND (( ${orders.status}='accepted' AND e.event_type='departure_timer_started' AND e.created_at<=${new Date(now.getTime()-DEPARTURE_REMINDER_MS)} AND (e.created_at<=${new Date(now.getTime()-DEPARTURE_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='depart-reminder:'||e.id::text))) OR (${orders.status}='arrived' AND e.event_type='arrival_verified' AND NOT EXISTS (SELECT 1 FROM order_events m WHERE m.order_id=e.order_id AND m.actor_id=${orders.userId} AND m.event_type='client_met_cleaner' AND m.created_at>=e.created_at) AND e.created_at<=${new Date(now.getTime()-FREE_WAIT_MS)} AND (e.created_at<=${new Date(now.getTime()-MAX_WAIT_MS)} OR NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='wait-reminder:'||e.id::text)))))`)).limit(50);
     for(const {id} of due){
       try{await db.transaction(async tx=>{
         const [o]=await tx.select().from(orders).where(eq(orders.id,id)).for("update");
@@ -523,6 +542,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         const [event]=await tx.select({id:orderEvents.id,createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,o.cleanerId),eq(orderEvents.eventType,eventType),gte(orderEvents.createdAt,o.acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
         if(!event)return;
         const started=event.createdAt,current=new Date(),limit=departure?DEPARTURE_MS:MAX_WAIT_MS;
+        if(!departure&&await this.meetingAt(tx,o,started))return;
         if(deadlineReached(started,limit,current)){
           if(departure){
             await tx.update(orders).set({status:"replacement_pending",cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null}).where(eq(orders.id,id));
@@ -543,12 +563,24 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async processMeetingReminders(now:Date){
+    const due=await db.select({id:orders.id}).from(orders).where(and(eq(orders.status,"arrived"),sql`EXISTS (SELECT 1 FROM order_events e WHERE e.order_id=${orders.id} AND e.actor_id=${orders.userId} AND e.event_type='client_met_cleaner' AND e.created_at>=${orders.acceptedAt} AND e.created_at<=${new Date(now.getTime()-5*60_000)} AND NOT EXISTS (SELECT 1 FROM notification_outbox n WHERE n.dedupe_key='meeting-reminder:'||e.id::text) AND NOT EXISTS (SELECT 1 FROM order_events v WHERE v.order_id=e.order_id AND v.event_type='arrival_verified' AND v.created_at>e.created_at))`)).limit(50);
+    for(const {id} of due)await db.transaction(async tx=>{
+      const [o]=await tx.select().from(orders).where(eq(orders.id,id)).for("update");
+      if(!o||o.status!=="arrived"||!o.cleanerId||!o.userId||!o.acceptedAt)return;
+      const arrival=await this.lifecycleStart(tx,id,o.cleanerId,o.acceptedAt,"arrival_verified");
+      const [met]=await tx.select({id:orderEvents.id,createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,o.userId),eq(orderEvents.eventType,"client_met_cleaner"),gte(orderEvents.createdAt,arrival??o.acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
+      if(met&&deadlineReached(met.createdAt,5*60_000,now))await tx.insert(notificationOutbox).values({dedupeKey:"meeting-reminder:"+met.id,recipientId:o.cleanerId,orderId:id,kind:"meeting_start_reminder",message:"Клиент подтвердил встречу. Если вы приступили к работе, нажмите «Начать уборку». Ожидание уже остановлено.",expiresAt:new Date(now.getTime()+15*60_000)}).onConflictDoNothing();
+    });
+  }
+
   async startCleaning(orderId: string, cleanerId: string) {
     return db.transaction(async tx => {
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
       if(!order||order.cleanerId!==cleanerId||order.status!=="arrived")throw new ConflictException("Заказ уже изменён");
       const timer=await this.lifecycleStart(tx,orderId,cleanerId,order.acceptedAt,"arrival_verified");
-      if(timer&&deadlineReached(timer,MAX_WAIT_MS,new Date()))throw new ConflictException("Время ожидания истекло. Обновите заказы.");
+      const met=await this.meetingAt(tx,order,timer);
+      if(!met&&timer&&deadlineReached(timer,MAX_WAIT_MS,new Date()))throw new ConflictException("Время ожидания истекло. Обновите заказы.");
       const [updated] = await tx.update(orders)
         .set({ status: "in_progress" })
         .where(and(eq(orders.id, orderId), eq(orders.cleanerId, cleanerId), eq(orders.status, "arrived")))
@@ -718,6 +750,36 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     return { status: order.status, sent, declined, awaiting, cleaner, tripLocation, travelMode:order.travelMode, etaMinutes:order.etaMinutes, etaCalculatedAt:order.etaCalculatedAt, cleanerId:order.cleanerId };
   }
 
+  async recleanRequests(cleanerId:string){
+    return db.select({id:orderIncidents.id,orderId:orders.id,cleaningType:orders.cleaningType,area:orders.area,comment:orderIncidents.comment,createdAt:orderIncidents.createdAt}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.cleanerId,cleanerId),eq(orderIncidents.kind,"reclean_request"),eq(orders.cleanerId,cleanerId),eq(orders.status,"disputed"))).orderBy(desc(orderIncidents.createdAt)).limit(20);
+  }
+  async answerReclean(requestId:string,cleanerId:string,accept:boolean){
+    const [proposal]=await db.select().from(orderIncidents).where(and(eq(orderIncidents.id,requestId),eq(orderIncidents.cleanerId,cleanerId),eq(orderIncidents.kind,"reclean_request"))).limit(1);
+    if(!proposal)throw new ConflictException("Предложение недоступно");
+    return db.transaction(async tx=>{
+      const [claim]=await tx.select().from(orderIncidents).where(eq(orderIncidents.id,proposal.reason)).for("update");
+      if(!claim||!["open","in_review"].includes(claim.supportStatus??""))throw new ConflictException("Обращение закрыто");
+      if(accept)await tx.select({id:cleanerProfiles.userId}).from(cleanerProfiles).where(eq(cleanerProfiles.userId,cleanerId)).for("update");
+      const [order]=await tx.select().from(orders).where(eq(orders.id,proposal.orderId)).for("update");
+      if(!order||order.status!=="disputed"||order.cleanerId!==cleanerId||claim.orderId!==order.id)throw new ConflictException("Заказ изменился");
+      const [request]=await tx.select().from(orderIncidents).where(and(eq(orderIncidents.id,requestId),eq(orderIncidents.kind,"reclean_request"))).for("update");
+      if(!request)throw new ConflictException("Предложение уже обработано");
+      const now=new Date();
+      if(accept){
+        const [busy]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]))).limit(1);
+        if(busy)throw new ConflictException("Сначала завершите текущий активный заказ");
+        await tx.insert(orderIncidents).values({orderId:order.id,actorId:cleanerId,actorRole:"cleaner",cleanerId,kind:"reclean_snapshot",reason:claim.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Исходный фотоотчёт перед повторной уборкой"});
+        await tx.update(orders).set({status:"accepted",acceptedAt:now,travelMode:null,etaMinutes:null,etaCalculatedAt:null,completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
+        await tx.insert(orderEvents).values([{orderId:order.id,actorId:cleanerId,eventType:"reclean_started",createdAt:now},{orderId:order.id,actorId:cleanerId,eventType:"departure_timer_started",createdAt:now}]);
+        await tx.update(orderIncidents).set({supportStatus:"resolved",supportResolvedAt:now,supportUpdatedAt:now}).where(eq(orderIncidents.id,claim.id));
+      }
+      await tx.update(orderIncidents).set({kind:accept?"reclean_accepted":"reclean_declined"}).where(eq(orderIncidents.id,requestId));
+      await tx.insert(supportAudit).values({incidentId:claim.id,actorId:cleanerId,action:accept?"reclean_accepted":"reclean_declined",note:accept?"Клинер свободен и принял повторную уборку":"Клинер отказался. Требуется новое решение поддержки."});
+      if(order.userId)await tx.insert(notificationOutbox).values({dedupeKey:"reclean-answer:"+requestId,recipientId:order.userId,orderId:order.id,kind:"reclean_answer",message:accept?"Клинер принял повторную уборку. Ожидаем выезда. Дополнительной оплаты нет.":"Клинер не принял повторную уборку. Поддержка рассмотрит другой вариант."}).onConflictDoNothing();
+      return {orderId:order.id,status:accept?"accepted":"disputed"};
+    });
+  }
+
   async findCleanerJobs(cleanerId: string) {
     const jobs=await db.select({
       userId:orders.userId,cleanerId:orders.cleanerId,acceptedAt:orders.acceptedAt,
@@ -810,7 +872,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(typeof photo!=="string"||photo.length>420000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
       const bytes=Buffer.from(photo.slice(23),"base64");if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректная фотография");
     }
-    if(["other","damage_partial","damage_full","damage_review","arrival_unverified"].includes(reason)&&!comment)throw new BadRequestException("Опишите причину");
+    if(["other","damage_partial","damage_full","damage_review","arrival_unverified","access_disputed"].includes(reason)&&!comment)throw new BadRequestException("Опишите причину");
     const result=await db.transaction(async tx=>{
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
       if(!order||(role==="client"?order.userId!==actorId:order.cleanerId!==actorId)){
@@ -826,6 +888,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         if(existing)throw new ConflictException("По этому заказу уже рассматривается претензия по ущербу");
       }
       const verifiedWait=order.cleanerId&&order.status==="arrived"?await this.lifecycleStart(tx,orderId,order.cleanerId,order.acceptedAt,"arrival_verified"):null;
+      const met=order.status==="arrived"?await this.meetingAt(tx,order,verifiedWait):null;
+      if(met&&(action==="cancel"||action==="release"||action==="wait"))throw new ConflictException("Встреча подтверждена. При проблеме обратитесь в поддержку.");
+      if(reason==="access_disputed"&&!met)throw new ConflictException("Встреча ещё не подтверждена");
       if(role==="cleaner"&&verifiedWait&&action==="wait")return {status:order.status,waitStartedAt:verifiedWait,duplicate:true,clientId:null,cleanerId:null};
       if(role==="cleaner"&&verifiedWait&&needsWait(reason))throw new ConflictException("Ожидание уже идёт. Через 30 минут заказ завершится автоматически.");
       if(role==="cleaner"&&(action==="wait"||needsWait(reason))){
@@ -892,7 +957,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const [wait]=role==="cleaner"&&order.acceptedAt?await db.select({createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.actorId,actorId),eq(orderIncidents.kind,"wait"),gte(orderIncidents.createdAt,order.acceptedAt))).orderBy(desc(orderIncidents.createdAt)).limit(1):[];
     const departure=order.cleanerId&&order.status==="accepted"?await this.lifecycleStart(db,orderId,order.cleanerId,order.acceptedAt,"departure_timer_started"):null;
     const arrival=order.cleanerId&&order.status==="arrived"?await this.lifecycleStart(db,orderId,order.cleanerId,order.acceptedAt,"arrival_verified"):null;
-    return {status:order.status,serverNow:new Date(),departureDeadline:departure?new Date(departure.getTime()+DEPARTURE_MS):null,arrivalVerifiedAt:arrival,waitStartedAt:arrival??wait?.createdAt??null};
+    const met=order.status==="arrived"?await this.meetingAt(db,order,arrival):null;
+    return {status:order.status,meetingConfirmedAt:met,serverNow:new Date(),departureDeadline:departure?new Date(departure.getTime()+DEPARTURE_MS):null,arrivalVerifiedAt:arrival,waitStartedAt:arrival??wait?.createdAt??null};
   }
 
   async findMinePage(userId: string, section: ClientHistorySection, page: number) {
@@ -922,7 +988,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   async findOneForClient(orderId: string, clientId: string) {
     const [order] = await db.select().from(orders)
       .where(and(eq(orders.id, orderId), eq(orders.userId, clientId))).limit(1);
-    return order ?? null;
+    if(!order)return null;
+    const [reclean]=order.status==="disputed"?await db.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.kind,"reclean_request"))).limit(1):[];
+    return {...order,recleanPending:!!reclean};
   }
 
   async findByUserId(userId: string) {
