@@ -778,7 +778,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(accept){
         const [busy]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]))).limit(1);
         if(busy)throw new ConflictException("Сначала завершите текущий активный заказ");
-        await tx.insert(orderIncidents).values({orderId:order.id,actorId:cleanerId,actorRole:"cleaner",cleanerId,kind:"reclean_snapshot",reason:claim.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Исходный фотоотчёт перед повторной уборкой"});
+        if(order.completionPhotos?.length)await tx.insert(orderIncidents).values({orderId:order.id,actorId:cleanerId,actorRole:"cleaner",cleanerId,kind:"reclean_snapshot",reason:claim.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Исходный фотоотчёт перед повторной уборкой"});
         await tx.update(orders).set({status:"accepted",acceptedAt:now,travelMode:null,etaMinutes:null,etaCalculatedAt:null,completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
         await tx.insert(orderEvents).values([{orderId:order.id,actorId:cleanerId,eventType:"reclean_started",createdAt:now},{orderId:order.id,actorId:cleanerId,eventType:"departure_timer_started",createdAt:now}]);
         await tx.update(orderIncidents).set({supportStatus:"resolved",supportResolvedAt:now,supportUpdatedAt:now}).where(eq(orderIncidents.id,claim.id));
@@ -918,7 +918,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       const detach=!repeatVisit&&(action==="replacement"||(action==="release"&&status==="replacement_pending"));
       const incidentKind=repeatVisit&&["cancel","release","replacement"].includes(action)?"issue":detach?"released":action;
       const needsSupport=(repeatVisit&&status==="disputed")||isSupportCase(incidentKind,reason,order.status);
-      await tx.insert(orderIncidents).values({...(input.requestId?{id:input.requestId}:{}),orderId,actorId,actorRole:role,cleanerId:order.cleanerId,kind:incidentKind,reason,comment,photos,previousStatus:order.status,createdAt:now,...(needsSupport?{supportStatus:"open",supportUpdatedAt:now}:{})});
+      await tx.insert(orderIncidents).values({...(input.requestId?{id:input.requestId}:{}),orderId,actorId,actorRole:role,cleanerId:order.cleanerId,kind:incidentKind,reason:repeatVisit&&["cancel","release","replacement"].includes(action)?"reclean_interrupted":reason,comment:repeatVisit&&["cancel","release","replacement"].includes(action)?("Повторный визит не состоялся: "+reason+". "+(comment??"")).slice(0,1000):comment,photos,previousStatus:order.status,createdAt:now,...(needsSupport?{supportStatus:"open",supportUpdatedAt:now}:{})});
       if(status!==order.status){
         await tx.update(orders).set({status,...(detach?{cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null,matchingStartedAt:now}:{}),...(status==="disputed"?{completionIssueAt:now}:{})}).where(eq(orders.id,orderId));
         await tx.update(orderOffers).set({status:"revoked",respondedAt:now}).where(and(eq(orderOffers.orderId,orderId),eq(orderOffers.status,"offered")));

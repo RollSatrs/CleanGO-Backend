@@ -58,7 +58,7 @@ export class SupportService {
        await tx.update(orders).set({reviewVisibility:action==="hide_review"?"hidden":"published"}).where(eq(orders.id,order.id));
        resolved=true;
      }else if(action==="reclean_disputed"){
-       if(order.status!=="disputed"||incident.reason!=="quality"||incident.previousStatus!=="pending_confirmation"||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
+       if(order.status!=="disputed"||!(incident.reason==="quality"&&incident.previousStatus==="pending_confirmation"||incident.reason==="reclean_interrupted")||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
        const [pending]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_request"),eq(orderIncidents.reason,id))).limit(1);
        if(pending)throw new ConflictException("Предложение повторной уборки уже отправлено");
        const [request]=await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_request",reason:id,previousStatus:"disputed",comment:response}).returning({id:orderIncidents.id});
@@ -67,6 +67,7 @@ export class SupportService {
      }else if(action==="cancel_disputed"||action==="resume_disputed"){
        if(order.status!=="disputed"||incident.kind==="review_report")throw new ConflictException("Заказ уже не в споре");
        if(action==="resume_disputed"){
+         if(incident.reason==="reclean_interrupted")throw new ConflictException("Согласуйте повторный визит заново, чтобы запустить новый срок выезда");
          if(!order.cleanerId||order.cleanerId!==incident.cleanerId||!["accepted","en_route","arrived","in_progress","pending_confirmation"].includes(incident.previousStatus))throw new ConflictException("Нельзя возобновить этот заказ");
          const [other]=await tx.select({id:orders.id}).from(orders).where(and(eq(orders.cleanerId,order.cleanerId),inArray(orders.status,["accepted","en_route","arrived","in_progress"]),sql`${orders.id} <> ${order.id}`)).limit(1);
          if(other&&incident.previousStatus!=="pending_confirmation")throw new ConflictException("У клинера есть другой активный заказ");

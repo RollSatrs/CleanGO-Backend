@@ -18,6 +18,16 @@ describe("order exception rules",()=>{
   expect(allowedException("cleaner","in_progress","issue","unsafe")).toBe(true);
   expect(allowedException("client","arrived","issue","client_absent")).toBe(false);
  });
+ it("blocks ordinary interruption during work, but permits safety and damage reports",()=>{
+  for(const role of ["client","cleaner"] as const){
+   expect(allowedException(role,"in_progress","cancel","changed_plans")).toBe(false);
+   expect(allowedException(role,"in_progress","release","illness")).toBe(false);
+   expect(allowedException(role,"in_progress","issue","other")).toBe(false);
+   expect(allowedException(role,"in_progress","issue","unsafe")).toBe(true);
+  }
+  expect(allowedException("cleaner","arrived","issue","access_disputed")).toBe(true);
+  expect(allowedException("client","arrived","issue","access_disputed")).toBe(false);
+ });
  it("scopes damage claims and GPS support to eligible roles and states",()=>{
   expect(allowedException("client","completed","issue","damage_partial")).toBe(true);
   expect(allowedException("client","pending_confirmation","issue","damage_full")).toBe(true);
