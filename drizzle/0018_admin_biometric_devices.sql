@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS "admin_biometric_devices" ("owner_id" uuid PRIMARY KEY REFERENCES "users"("id"),"device_hash" text NOT NULL,"token_hash" text NOT NULL,"key_hash" text NOT NULL,"created_at" timestamptz NOT NULL DEFAULT now(),"last_used_at" timestamptz);

@@ -194,3 +194,7 @@ export const notificationOutbox=pgTable("notification_outbox",{
 export const supportMessages=pgTable("support_messages",{
  id:uuid("id").defaultRandom().primaryKey(),incidentId:uuid("incident_id").notNull().references(()=>orderIncidents.id),senderId:uuid("sender_id").notNull().references(()=>users.id),senderRole:text("sender_role").notNull(),body:text("body").notNull().default(""),photos:text("photos").array().notNull(),createdAt:timestamp("created_at",{withTimezone:true}).defaultNow().notNull(),
 },t=>[index("support_messages_incident_created_idx").on(t.incidentId,t.createdAt,t.id)]);
+
+export const adminBiometricDevices=pgTable("admin_biometric_devices",{
+ ownerId:uuid("owner_id").primaryKey().references(()=>users.id),deviceHash:text("device_hash").notNull(),tokenHash:text("token_hash").notNull(),keyHash:text("key_hash").notNull(),createdAt:timestamp("created_at",{withTimezone:true}).defaultNow().notNull(),lastUsedAt:timestamp("last_used_at",{withTimezone:true}),
+});

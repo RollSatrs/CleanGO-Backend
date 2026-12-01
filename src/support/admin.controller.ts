@@ -1,4 +1,5 @@
 import {Body,Controller,Get,Post,Patch,Req,Param,Query,UseGuards,ParseUUIDPipe,BadRequestException,Header} from "@nestjs/common";
+import {AuthGuard,type AuthenticatedRequest} from "../auth/auth.guard.js";
 import {AdminAuthService,AdminGuard,type AdminRequest} from "./admin-auth.js";
 import {AdminDataService} from "./admin-data.service.js";
 import {SupportService} from "./support.service.js";
@@ -9,6 +10,14 @@ export class AdminController{
  constructor(private readonly auth:AdminAuthService,private readonly data:AdminDataService,private readonly support:SupportService){}
  @Header("Cache-Control","no-store") @Post("session/start") start(@Body() body:{key?:unknown}){return this.auth.start(body?.key);}
  @Header("Cache-Control","no-store") @Post("session/verify") verify(@Body() body:{challengeId?:unknown;code?:unknown}){return this.auth.verify(body?.challengeId,body?.code);}
+ @Header("Cache-Control","no-store") @Post("qr/start") qrStart(){return this.auth.qrStart();}
+ @Header("Cache-Control","no-store") @Post("qr/consume") qrConsume(@Body() body:{id?:unknown;browser?:unknown}){return this.auth.qrConsume(body?.id,body?.browser,"login");}
+ @Header("Cache-Control","no-store") @UseGuards(AdminGuard) @Post("qr/pair") pair(@Req() req:AdminRequest){return this.auth.pairStart(req.admin.id,req.adminToken);}
+ @Header("Cache-Control","no-store") @UseGuards(AdminGuard) @Post("qr/pair-consume") pairConsume(@Req() req:AdminRequest,@Body() body:{id?:unknown;browser?:unknown}){return this.auth.qrConsume(body?.id,body?.browser,"pair",req.admin.id);}
+ @UseGuards(AdminGuard) @Post("qr/revoke") revoke(@Req() req:AdminRequest){return this.auth.revokePhone(req.admin.id);}
+ @Header("Cache-Control","no-store") @UseGuards(AuthGuard) @Get("phone/access") phoneAccess(@Req() req:AuthenticatedRequest){return this.auth.phoneAccess(req.user.id);}
+ @Header("Cache-Control","no-store") @UseGuards(AuthGuard) @Post("phone/inspect") inspect(@Req() req:AuthenticatedRequest,@Body() body:{id?:unknown;scan?:unknown}){return this.auth.phoneInspect(req.user.id,body?.id,body?.scan);}
+ @UseGuards(AuthGuard) @Post("phone/approve") approve(@Req() req:AuthenticatedRequest,@Body() body:{id?:unknown;scan?:unknown;deviceId?:unknown;token?:unknown}){return this.auth.phoneApprove(req.user.id,body);}
  @UseGuards(AdminGuard) @Get("session/me") me(@Req() req:AdminRequest){return {id:req.admin.id,name:req.admin.name};}
  @UseGuards(AdminGuard) @Post("session/logout") logout(@Req() req:AdminRequest){this.auth.logout(req.adminToken);return {ok:true};}
  @UseGuards(AdminGuard) @Get("dashboard") async dashboard(@Query("days") value="14"){const days=Number(value);if(!Number.isInteger(days)||days<1||days>90)throw new BadRequestException("Период: от 1 до 90 дней");return {...await this.support.overview(),...await this.data.dashboard(days)};}

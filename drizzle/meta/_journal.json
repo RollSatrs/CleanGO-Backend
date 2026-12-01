@@ -127,6 +127,13 @@
       "when": 1795550000005,
       "tag": "0017_support_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795550000006,
+      "tag": "0018_admin_biometric_devices",
+      "breakpoints": true
     }
   ]
 }
