@@ -1,7 +1,8 @@
-import {Injectable,NotFoundException} from "@nestjs/common";
+import {Injectable,NotFoundException,ConflictException} from "@nestjs/common";
 import {and,desc,eq,or,sql,count,isNotNull,inArray} from "drizzle-orm";
 import {db} from "../db/index.js";
 import {orders,users,cleanerProfiles,orderIncidents,orderEvents,userAvatars} from "../db/schema.js";
+import {isTestOwnerOrder,testArrivalEnabled} from "../orders/arrival-test.js";
 const orderFields={id:orders.id,userId:orders.userId,cleanerId:orders.cleanerId,status:orders.status,cleaningType:orders.cleaningType,area:orders.area,price:orders.price,createdAt:orders.createdAt,rating:orders.rating,reviewVisibility:orders.reviewVisibility,photoCount:sql<number>`coalesce(cardinality(${orders.completionPhotos}),0)::int`};
 @Injectable()
 export class AdminDataService{
@@ -56,12 +57,24 @@ export class AdminDataService{
    return {user:u,stats,orders:recent,cases,reviews,distribution,photoOrders};
  }
  async order(id:string){
-   const [o]=await db.select({...orderFields,address:orders.address,completionSubmittedAt:orders.completionSubmittedAt,clientConfirmedAt:orders.clientConfirmedAt,inspectionMethod:orders.inspectionMethod,reviewText:orders.reviewText,photoCount:sql<number>`coalesce(cardinality(${orders.completionPhotos}),0)::int`}).from(orders).where(eq(orders.id,id)).limit(1);
+   const [o]=await db.select({...orderFields,acceptedAt:orders.acceptedAt,address:orders.address,completionSubmittedAt:orders.completionSubmittedAt,clientConfirmedAt:orders.clientConfirmedAt,inspectionMethod:orders.inspectionMethod,reviewText:orders.reviewText,photoCount:sql<number>`coalesce(cardinality(${orders.completionPhotos}),0)::int`}).from(orders).where(eq(orders.id,id)).limit(1);
    if(!o)throw new NotFoundException("Заказ не найден");
    const events=await db.select({id:orderEvents.id,eventType:orderEvents.eventType,createdAt:orderEvents.createdAt}).from(orderEvents).where(eq(orderEvents.orderId,id)).orderBy(desc(orderEvents.createdAt)).limit(100);
    const cases=await db.select({id:orderIncidents.id,kind:orderIncidents.kind,reason:orderIncidents.reason,status:orderIncidents.supportStatus,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(eq(orderIncidents.orderId,id)).orderBy(desc(orderIncidents.createdAt)).limit(30);
    const names=await this.participants([o]);
-   return {order:{...o,clientName:o.userId?names.get(o.userId)??null:null,cleanerName:o.cleanerId?names.get(o.cleanerId)??null:null},events,cases};
+   const simulationAllowed=await testArrivalEnabled(db,o);
+   return {order:{...o,simulationAllowed,simulationEligible:isTestOwnerOrder(o),clientName:o.userId?names.get(o.userId)??null:null,cleanerName:o.cleanerId?names.get(o.cleanerId)??null:null},events,cases};
+ }
+ async setArrivalTest(id:string,ownerId:string,enabled:boolean){
+   return db.transaction(async tx=>{
+     const [o]=await tx.select().from(orders).where(eq(orders.id,id)).for("update");
+     if(!o||o.userId!==ownerId||!o.cleanerId||!isTestOwnerOrder(o))throw new ConflictException("Тестовый режим доступен только для собственного заказа владельца в пути");
+     await tx.insert(orderEvents).values([
+       {orderId:id,actorId:o.cleanerId,eventType:enabled?"test_arrival_enabled":"test_arrival_disabled"},
+       {orderId:id,actorId:ownerId,eventType:enabled?"owner_enabled_arrival_test":"owner_disabled_arrival_test"}
+     ]);
+     return {simulationAllowed:enabled};
+   });
  }
  async reviews(page:number,userId?:string){
    const rows=await db.select({...orderFields,reviewText:orders.reviewText,reviewedAt:orders.reviewedAt}).from(orders).where(and(isNotNull(orders.rating),userId?or(eq(orders.userId,userId),eq(orders.cleanerId,userId)):undefined)).orderBy(desc(orders.reviewedAt),desc(orders.id)).limit(21).offset((page-1)*20);

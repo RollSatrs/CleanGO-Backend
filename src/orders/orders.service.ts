@@ -8,6 +8,7 @@ import { rankCandidates, selectOfferBatch, type MatchingCandidate } from "./matc
 import { locationIsFresh, availabilityStatus, availabilityExpiresAt, type AvailabilityHours } from "./cleaner-availability.js";
 
 import {checkArrival,deadlineReached,DEPARTURE_MS,DEPARTURE_REMINDER_MS,FREE_WAIT_MS,MAX_WAIT_MS} from "./lifecycle-rules.js";
+import {testArrivalEnabled,validTestDistance} from "./arrival-test.js";
 import { isSupportCase } from "../support/support-rules.js";
 import { validRating, normalizedReview, matchingRating, reviewReportReasons } from "./review-rules.js";
 import { publicReputation } from "./reputation.js";
@@ -488,17 +489,25 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     return db.transaction(async tx=>{
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
       if(!order||order.cleanerId!==cleanerId||order.status!=="en_route")throw new ConflictException("Заказ не в пути или не назначен вам");
+      const payload=input&&typeof input==="object"?input as Record<string,unknown>:{};
+      const simulated=Object.prototype.hasOwnProperty.call(payload,"simulationDistanceMeters");
       if(order.latitude==null||order.longitude==null)throw new BadRequestException("У заказа нет точных координат. Обратитесь в поддержку.");
-      const result=checkArrival(input,{latitude:Number(order.latitude),longitude:Number(order.longitude)});
-      if(!result.ok)throw new BadRequestException(result.message);
+      if(simulated){
+        if(!await testArrivalEnabled(tx,order))throw new ConflictException("Тестовое прибытие не разрешено для этого заказа");
+        if(!validTestDistance(payload.simulationDistanceMeters))throw new BadRequestException("Тестовое расстояние вне допустимой зоны прибытия");
+      }else{
+        const result=checkArrival(input,{latitude:Number(order.latitude),longitude:Number(order.longitude)});
+        if(!result.ok)throw new BadRequestException(result.message);
+      }
       const now=new Date();
       const [updated]=await tx.update(orders).set({status:"arrived"}).where(eq(orders.id,orderId)).returning();
       await tx.insert(orderEvents).values([
         {orderId,actorId:cleanerId,eventType:"cleaner_arrived",createdAt:now},
         {orderId,actorId:cleanerId,eventType:"arrival_verified",createdAt:now},
+        ...(simulated?[{orderId,actorId:cleanerId,eventType:"arrival_simulated",createdAt:now}]:[]),
         {orderId,actorId:cleanerId,eventType:"trip_location_off",createdAt:now}
       ]);
-      if(order.userId)await tx.insert(notificationOutbox).values({dedupeKey:"arrival-wait:"+orderId+":"+now.toISOString(),recipientId:order.userId,orderId,kind:"arrival_wait",message:"Клинер прибыл. Встретьте его: первые 10 минут ожидания бесплатны, через 30 минут заказ может быть отменён. В тестовом режиме списаний нет.",expiresAt:new Date(now.getTime()+MAX_WAIT_MS)}).onConflictDoNothing();
+      if(order.userId)await tx.insert(notificationOutbox).values({dedupeKey:"arrival-wait:"+orderId+":"+now.toISOString(),recipientId:order.userId,orderId,kind:"arrival_wait",message:simulated?"ТЕСТ: прибытие симулировано владельцем. Запущен обычный таймер ожидания 10–30 минут. Списаний нет.":"Клинер прибыл. Встретьте его: первые 10 минут ожидания бесплатны, через 30 минут заказ может быть отменён. В тестовом режиме списаний нет.",expiresAt:new Date(now.getTime()+MAX_WAIT_MS)}).onConflictDoNothing();
       return updated;
     });
   }
@@ -710,7 +719,8 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async findCleanerJobs(cleanerId: string) {
-    return db.select({
+    const jobs=await db.select({
+      userId:orders.userId,cleanerId:orders.cleanerId,acceptedAt:orders.acceptedAt,
       id: orders.id, status: orders.status, cleaningType: orders.cleaningType,
       area: orders.area, price: orders.price, address: orders.address,
       createdAt: orders.createdAt, latitude: orders.latitude, longitude: orders.longitude, clientFirstName: users.firstName,
@@ -718,6 +728,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     }).from(orders).leftJoin(users, eq(orders.userId, users.id))
       .where(and(eq(orders.cleanerId, cleanerId), sql`${orders.status} IN ('accepted', 'en_route', 'arrived', 'in_progress')`))
       .orderBy(desc(orders.createdAt));
+    return Promise.all(jobs.map(async job=>{const simulationAllowed=await testArrivalEnabled(db,job);const {userId,cleanerId,acceptedAt,...visible}=job;return {...visible,simulationAllowed};}));
   }
 
   /**
