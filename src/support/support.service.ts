@@ -2,7 +2,7 @@ import {BadRequestException,ConflictException,Injectable,NotFoundException} from
 import {and,desc,eq,isNotNull,sql,count,inArray,or} from "drizzle-orm";
 import {db} from "../db/index.js";
 import {orders,orderIncidents,supportAudit,orderEvents,users,cleanerProfiles,notificationOutbox,supportMessages} from "../db/schema.js";
-import {supportActions,type SupportAction,sharedCaseReasons,sharedCase,caseVisible,decisionActions} from "./support-rules.js";
+import {supportActions,type SupportAction,sharedCaseReasons,sharedCase,caseVisible,decisionActions,ownsDispute} from "./support-rules.js";
 
 const listing={id:orderIncidents.id,orderId:orderIncidents.orderId,kind:orderIncidents.kind,reason:orderIncidents.reason,comment:orderIncidents.comment,status:orderIncidents.supportStatus,response:orderIncidents.supportResponse,createdAt:orderIncidents.createdAt,updatedAt:orderIncidents.supportUpdatedAt};
 @Injectable()
@@ -13,19 +13,21 @@ export class SupportService {
    return {items:items.slice(0,20),page,hasMore:items.length>20};
  }
  async queue(status:string,page:number){
-   const where=status==="all"?isNotNull(orderIncidents.supportStatus):eq(orderIncidents.supportStatus,status);
+   const waiting=sql<boolean>`(SELECT ${supportMessages.senderRole} FROM ${supportMessages} WHERE ${supportMessages.incidentId}=${orderIncidents.id} ORDER BY ${supportMessages.createdAt} DESC,${supportMessages.id} DESC LIMIT 1)=\'admin\'`;
+   const repeat=sql<boolean>`EXISTS (SELECT 1 FROM order_incidents visit WHERE visit.order_id=${orderIncidents.orderId} AND visit.reason=${orderIncidents.id}::text AND visit.kind IN (\'reclean_request\',\'reclean_accepted\'))`;
+   const where=status==="all"?isNotNull(orderIncidents.supportStatus):status==="waiting"?and(eq(orderIncidents.supportStatus,"in_review"),waiting):status==="reclean"?and(eq(orderIncidents.supportStatus,"in_review"),repeat):eq(orderIncidents.supportStatus,status);
    const items=await db.select({...listing,actorRole:orderIncidents.actorRole,assignedTo:orderIncidents.supportAssignedTo,orderStatus:orders.status}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(where).orderBy(desc(orderIncidents.createdAt),desc(orderIncidents.id)).limit(21).offset((page-1)*20);
    return {items:items.slice(0,20),page,hasMore:items.length>20};
  }
  async detail(id:string){
-   const [item]=await db.select({...listing,actorRole:orderIncidents.actorRole,assignedTo:orderIncidents.supportAssignedTo,actorId:orderIncidents.actorId,previousStatus:orderIncidents.previousStatus,photos:orderIncidents.photos,orderStatus:orders.status,reviewText:orders.reviewText,rating:orders.rating,reviewVisibility:orders.reviewVisibility}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
+   const [item]=await db.select({...listing,actorRole:orderIncidents.actorRole,assignedTo:orderIncidents.supportAssignedTo,actorId:orderIncidents.actorId,previousStatus:orderIncidents.previousStatus,photos:orderIncidents.photos,orderStatus:orders.status,completionIssueAt:orders.completionIssueAt,reviewText:orders.reviewText,rating:orders.rating,reviewVisibility:orders.reviewVisibility}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
    if(!item)throw new NotFoundException("Обращение не найдено");
    const audit=await db.select({id:supportAudit.id,action:supportAudit.action,note:supportAudit.note,createdAt:supportAudit.createdAt}).from(supportAudit).where(eq(supportAudit.incidentId,id)).orderBy(desc(supportAudit.createdAt)).limit(100);
    const evidence=await db.select({id:orderIncidents.id,comment:orderIncidents.comment,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"damage_evidence"),eq(orderIncidents.reason,id))).orderBy(desc(orderIncidents.createdAt)).limit(5);
    const snapshots=await db.select({id:orderIncidents.id,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"reclean_snapshot"),eq(orderIncidents.reason,id))).limit(5);
    const [visit]=await db.select({kind:orderIncidents.kind}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.reason,id),inArray(orderIncidents.kind,["reclean_request","reclean_accepted","reclean_declined"]))).orderBy(desc(orderIncidents.createdAt)).limit(1);
    const recleanPhase=visit?.kind.replace("reclean_","")??null;
-   return {...item,audit,evidence,snapshots,recleanPhase,availableActions:decisionActions({...item,recleanPhase})};
+   return {...item,audit,evidence,snapshots,recleanPhase,availableActions:decisionActions({...item,recleanPhase,blocking:ownsDispute({status:item.orderStatus,completionIssueAt:item.completionIssueAt},item)})};
  }
  async thread(id:string,actorId:string,role:string){
    const [item]=await db.select({...listing,actorId:orderIncidents.actorId,actorRole:orderIncidents.actorRole,cleanerId:orderIncidents.cleanerId,clientId:orders.userId,photos:orderIncidents.photos}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
@@ -86,14 +88,14 @@ export class SupportService {
        await tx.update(orders).set({reviewVisibility:action==="hide_review"?"hidden":"published"}).where(eq(orders.id,order.id));
        resolved=true;
      }else if(action==="reclean_disputed"){
-       if(order.status!=="disputed"||!(incident.reason==="quality"&&incident.previousStatus==="pending_confirmation"||incident.reason==="reclean_interrupted")||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
+       if(!ownsDispute(order,incident)||!(incident.reason==="quality"&&incident.previousStatus==="pending_confirmation"||incident.reason==="reclean_interrupted")||!order.cleanerId||order.cleanerId!==incident.cleanerId)throw new ConflictException("Доработка доступна только по спору о качестве после отправки результата");
        const [pending]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_request"),eq(orderIncidents.reason,id))).limit(1);
        if(pending)throw new ConflictException("Предложение повторной уборки уже отправлено");
        const [request]=await tx.insert(orderIncidents).values({orderId:order.id,actorId,actorRole:"admin",cleanerId:order.cleanerId,kind:"reclean_request",reason:id,previousStatus:"disputed",comment:response}).returning({id:orderIncidents.id});
        await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:"reclean_requested"});
        for(const recipient of [order.userId,order.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean-request:"+request.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"reclean_requested",message:recipient===order.cleanerId?"Поддержка предложила бесплатную повторную уборку. Откройте «Мои заказы» и примите её, когда будете свободны.":"Поддержка предложила повторную уборку. Ожидаем подтверждения свободного клинера. Повторной оплаты нет."}).onConflictDoNothing();
      }else if(action==="cancel_disputed"||action==="resume_disputed"){
-       if(order.status!=="disputed"||incident.kind==="review_report")throw new ConflictException("Заказ уже не в споре");
+       if(!ownsDispute(order,incident)||incident.kind==="review_report")throw new ConflictException("Заказ уже не в споре");
        if(action==="resume_disputed"){
          if(incident.reason==="reclean_interrupted")throw new ConflictException("Согласуйте повторный визит заново, чтобы запустить новый срок выезда");
          if(!order.cleanerId||order.cleanerId!==incident.cleanerId||!["accepted","en_route","arrived","in_progress","pending_confirmation"].includes(incident.previousStatus))throw new ConflictException("Нельзя возобновить этот заказ");
@@ -103,9 +105,10 @@ export class SupportService {
        await tx.update(orderIncidents).set({kind:"reclean_withdrawn"}).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_request"),eq(orderIncidents.reason,id)));
        await tx.update(orders).set({status:action==="cancel_disputed"?"cancelled":incident.previousStatus==="arrived"?"en_route":incident.previousStatus,...(action==="resume_disputed"?{completionIssueAt:null}:{})}).where(eq(orders.id,order.id));
        await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:action==="cancel_disputed"?"order_cancelled":"support_order_resumed"});
+       if(action==="cancel_disputed"){const visits=await tx.select({claim:orderIncidents.reason}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.kind,"reclean_accepted")));if(visits.length)await tx.update(orderIncidents).set({supportStatus:"resolved",supportResolvedAt:now,supportUpdatedAt:now}).where(and(eq(orderIncidents.orderId,order.id),inArray(orderIncidents.id,visits.map(v=>v.claim)),inArray(orderIncidents.supportStatus,["open","in_review"])));}
        resolved=true;
      }else if(action==="resolve"){
-       if(order.status==="disputed"&&incident.kind!=="review_report")throw new ConflictException("Сначала выберите решение по спорному заказу");
+       if(ownsDispute(order,incident)&&incident.kind!=="review_report")throw new ConflictException("Сначала выберите решение по спорному заказу");
        const [visit]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.reason,id),eq(orderIncidents.kind,"reclean_accepted"))).limit(1);if(visit&&order.status!=="completed"&&order.status!=="cancelled")throw new ConflictException("Сначала дождитесь завершения повторной уборки");
        resolved=true;
      }

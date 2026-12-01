@@ -21,3 +21,5 @@ describe('OrdersService', () => {
     expect(service).toBeDefined();
   });
 });
+
+vi.mock('../db/index.js',()=>({db:{},pool:{}}));

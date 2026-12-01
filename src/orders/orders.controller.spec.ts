@@ -174,3 +174,5 @@ describe('OrdersController', () => {
   });
 
 });
+
+vi.mock('../db/index.js',()=>({db:{},pool:{}}));

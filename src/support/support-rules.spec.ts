@@ -1,5 +1,5 @@
 import {describe,it,expect} from "vitest";
-import {isSupportCase,canManageSupport,caseVisible,decisionActions} from "./support-rules.js";
+import {isSupportCase,canManageSupport,caseVisible,decisionActions,ownsDispute} from "./support-rules.js";
 describe("support",()=>{
  it("routes incidents needing review, not ordinary cancellation or timer",()=>{
   expect(isSupportCase("issue","quality","completed")).toBe(true);
@@ -19,3 +19,5 @@ describe("support",()=>{
 
 it("limits shared discussion to order participants and keeps safety reports private",()=>{const i={actorId:"a",cleanerId:"b",clientId:"a",kind:"issue",reason:"quality"};expect(caseVisible(i,"b")).toBe(true);expect(caseVisible(i,"stranger")).toBe(false);expect(caseVisible({...i,reason:"unsafe"},"b")).toBe(false);expect(caseVisible({...i,reason:"private_support"},"a")).toBe(true);});
 it("does not offer resumption of active work or close an active repeat visit",()=>{const i={kind:"issue",reason:"quality",previousStatus:"in_progress",orderStatus:"in_progress",status:"in_review"};expect(decisionActions(i)).toEqual(["resolve"]);expect(decisionActions({...i,recleanPhase:"accepted"})).toEqual([]);expect(decisionActions({...i,previousStatus:"pending_confirmation",orderStatus:"disputed"})).toContain("reclean_disputed");});
+
+it("does not let one complaint control a separate dispute",()=>{const now=new Date();const incident={createdAt:now,kind:"issue",reason:"unsafe",previousStatus:"in_progress"};expect(ownsDispute({status:"disputed",completionIssueAt:now},incident)).toBe(true);expect(ownsDispute({status:"disputed",completionIssueAt:new Date(now.getTime()+1)},incident)).toBe(false);expect(decisionActions({...incident,status:"in_review",orderStatus:"disputed",blocking:false})).toEqual(["resolve"]);});
