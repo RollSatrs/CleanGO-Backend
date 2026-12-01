@@ -29,11 +29,16 @@ export class SupportService {
    const recleanPhase=visit?.kind.replace("reclean_","")??null;
    return {...item,audit,evidence,snapshots,recleanPhase,availableActions:decisionActions({...item,recleanPhase,blocking:ownsDispute({status:item.orderStatus,completionIssueAt:item.completionIssueAt},item)})};
  }
- async thread(id:string,actorId:string,role:string){
+ async thread(id:string,actorId:string,role:string,before?:string){
+   if(before!==undefined&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(before))throw new BadRequestException("Некорректная страница переписки");
    const [item]=await db.select({...listing,actorId:orderIncidents.actorId,actorRole:orderIncidents.actorRole,cleanerId:orderIncidents.cleanerId,clientId:orders.userId,photos:orderIncidents.photos}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
    if(!item||(role!=="admin"&&!caseVisible(item,actorId)))throw new NotFoundException("Обращение не найдено");
-   const messages=await db.select({id:supportMessages.id,role:supportMessages.senderRole,body:supportMessages.body,photos:supportMessages.photos,createdAt:supportMessages.createdAt}).from(supportMessages).where(eq(supportMessages.incidentId,id)).orderBy(desc(supportMessages.createdAt),desc(supportMessages.id)).limit(40);
-   return {id,orderId:item.orderId,status:item.status,shared:sharedCase(item.kind,item.reason),initial:{role:item.actorRole,body:item.comment,photos:item.photos,createdAt:item.createdAt},response:item.response,messages:messages.reverse(),truncated:messages.length===40};
+   const rows=await db.select({id:supportMessages.id,role:supportMessages.senderRole,body:supportMessages.body,photos:supportMessages.photos,createdAt:supportMessages.createdAt}).from(supportMessages).where(and(eq(supportMessages.incidentId,id),before?sql`(${supportMessages.createdAt},${supportMessages.id}) < (SELECT cursor.created_at,cursor.id FROM support_messages cursor WHERE cursor.id=${before}::uuid AND cursor.incident_id=${id}::uuid)`:undefined)).orderBy(desc(supportMessages.createdAt),desc(supportMessages.id)).limit(41);
+   // Keep responses below Vercel's payload limit even when every message contains photos.
+   const messages:typeof rows=[];let bytes=0;
+   for(const row of rows){const size=Buffer.byteLength(JSON.stringify(row),"utf8");if(messages.length>=40||bytes+size>2500000)break;messages.push(row);bytes+=size;}
+   const nextBefore=rows.length>messages.length?messages.at(-1)?.id??null:null;
+   return {id,orderId:item.orderId,status:item.status,shared:sharedCase(item.kind,item.reason),initial:{role:item.actorRole,body:item.comment,photos:item.photos,createdAt:item.createdAt},response:item.response,messages:messages.reverse(),truncated:!!nextBefore,nextBefore};
  }
  async message(id:string,actorId:string,role:"admin"|"client"|"cleaner",input:{body?:unknown;photos?:unknown}){
    const body=typeof input?.body==="string"?input.body.trim():"";
