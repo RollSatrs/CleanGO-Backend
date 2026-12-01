@@ -1,15 +1,15 @@
 import {BadRequestException,ConflictException,Injectable,NotFoundException} from "@nestjs/common";
-import {and,desc,eq,isNotNull,sql,count,inArray} from "drizzle-orm";
+import {and,desc,eq,isNotNull,sql,count,inArray,or} from "drizzle-orm";
 import {db} from "../db/index.js";
-import {orders,orderIncidents,supportAudit,orderEvents,users,cleanerProfiles,notificationOutbox} from "../db/schema.js";
-import {supportActions,type SupportAction} from "./support-rules.js";
+import {orders,orderIncidents,supportAudit,orderEvents,users,cleanerProfiles,notificationOutbox,supportMessages} from "../db/schema.js";
+import {supportActions,type SupportAction,sharedCaseReasons,sharedCase,caseVisible,decisionActions} from "./support-rules.js";
 
 const listing={id:orderIncidents.id,orderId:orderIncidents.orderId,kind:orderIncidents.kind,reason:orderIncidents.reason,comment:orderIncidents.comment,status:orderIncidents.supportStatus,response:orderIncidents.supportResponse,createdAt:orderIncidents.createdAt,updatedAt:orderIncidents.supportUpdatedAt};
 @Injectable()
 export class SupportService {
  async mine(actorId:string,page:number){
-   const where=and(eq(orderIncidents.actorId,actorId),isNotNull(orderIncidents.supportStatus));
-   const items=await db.select(listing).from(orderIncidents).where(where).orderBy(desc(orderIncidents.createdAt),desc(orderIncidents.id)).limit(21).offset((page-1)*20);
+   const where=and(isNotNull(orderIncidents.supportStatus),or(eq(orderIncidents.actorId,actorId),and(eq(orderIncidents.kind,"issue"),inArray(orderIncidents.reason,[...sharedCaseReasons]),or(eq(orderIncidents.cleanerId,actorId),eq(orders.userId,actorId)))));
+   const items=await db.select({...listing,actorRole:orderIncidents.actorRole}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(where).orderBy(desc(orderIncidents.createdAt),desc(orderIncidents.id)).limit(21).offset((page-1)*20);
    return {items:items.slice(0,20),page,hasMore:items.length>20};
  }
  async queue(status:string,page:number){
@@ -23,7 +23,35 @@ export class SupportService {
    const audit=await db.select({id:supportAudit.id,action:supportAudit.action,note:supportAudit.note,createdAt:supportAudit.createdAt}).from(supportAudit).where(eq(supportAudit.incidentId,id)).orderBy(desc(supportAudit.createdAt)).limit(100);
    const evidence=await db.select({id:orderIncidents.id,comment:orderIncidents.comment,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"damage_evidence"),eq(orderIncidents.reason,id))).orderBy(desc(orderIncidents.createdAt)).limit(5);
    const snapshots=await db.select({id:orderIncidents.id,photos:orderIncidents.photos,createdAt:orderIncidents.createdAt}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.kind,"reclean_snapshot"),eq(orderIncidents.reason,id))).limit(5);
-   return {...item,audit,evidence,snapshots};
+   const [visit]=await db.select({kind:orderIncidents.kind}).from(orderIncidents).where(and(eq(orderIncidents.orderId,item.orderId),eq(orderIncidents.reason,id),inArray(orderIncidents.kind,["reclean_request","reclean_accepted","reclean_declined"]))).orderBy(desc(orderIncidents.createdAt)).limit(1);
+   const recleanPhase=visit?.kind.replace("reclean_","")??null;
+   return {...item,audit,evidence,snapshots,recleanPhase,availableActions:decisionActions({...item,recleanPhase})};
+ }
+ async thread(id:string,actorId:string,role:string){
+   const [item]=await db.select({...listing,actorId:orderIncidents.actorId,actorRole:orderIncidents.actorRole,cleanerId:orderIncidents.cleanerId,clientId:orders.userId,photos:orderIncidents.photos}).from(orderIncidents).innerJoin(orders,eq(orders.id,orderIncidents.orderId)).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).limit(1);
+   if(!item||(role!=="admin"&&!caseVisible(item,actorId)))throw new NotFoundException("Обращение не найдено");
+   const messages=await db.select({id:supportMessages.id,role:supportMessages.senderRole,body:supportMessages.body,photos:supportMessages.photos,createdAt:supportMessages.createdAt}).from(supportMessages).where(eq(supportMessages.incidentId,id)).orderBy(desc(supportMessages.createdAt),desc(supportMessages.id)).limit(40);
+   return {id,orderId:item.orderId,status:item.status,shared:sharedCase(item.kind,item.reason),initial:{role:item.actorRole,body:item.comment,photos:item.photos,createdAt:item.createdAt},response:item.response,messages:messages.reverse(),truncated:messages.length===40};
+ }
+ async message(id:string,actorId:string,role:"admin"|"client"|"cleaner",input:{body?:unknown;photos?:unknown}){
+   const body=typeof input?.body==="string"?input.body.trim():"";
+   const photos=input?.photos??[];
+   if(body.length>1500||!Array.isArray(photos)||photos.length>3||(!body&&!photos.length))throw new BadRequestException("Напишите сообщение или добавьте фото");
+   for(const photo of photos){if(typeof photo!=="string"||photo.length>420000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Некорректное фото");const bytes=Buffer.from(photo.slice(23),"base64");if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректное фото");}
+   await db.transaction(async tx=>{
+     const [incident]=await tx.select().from(orderIncidents).where(and(eq(orderIncidents.id,id),isNotNull(orderIncidents.supportStatus))).for("update");
+     if(!incident)throw new NotFoundException("Обращение не найдено");
+     const [order]=await tx.select({userId:orders.userId}).from(orders).where(eq(orders.id,incident.orderId)).limit(1);
+     if(!order||(role!=="admin"&&!caseVisible({...incident,clientId:order.userId},actorId)))throw new NotFoundException("Обращение не найдено");
+     if(incident.supportStatus==="resolved")throw new ConflictException("Обращение уже закрыто");
+     if(role==="admin"&&incident.supportAssignedTo&&incident.supportAssignedTo!==actorId)throw new ConflictException("Обращение назначено другому сотруднику");
+     const [message]=await tx.insert(supportMessages).values({incidentId:id,senderId:actorId,senderRole:role,body,photos:photos as string[]}).returning({id:supportMessages.id});
+     const now=new Date();
+     await tx.update(orderIncidents).set({supportUpdatedAt:now,...(role==="admin"?{supportStatus:"in_review",supportAssignedTo:actorId,...(body?{supportResponse:body}:{})}:{})}).where(eq(orderIncidents.id,id));
+     const recipients=sharedCase(incident.kind,incident.reason)?[order.userId,incident.cleanerId,incident.actorId]:[incident.actorId];
+     for(const recipient of new Set(recipients))if(recipient&&recipient!==actorId)await tx.insert(notificationOutbox).values({dedupeKey:"support-message:"+message.id+":"+recipient,recipientId:recipient,orderId:incident.orderId,kind:"support_message",message:"Новое сообщение по обращению CleanGo. Откройте «Мои обращения»."}).onConflictDoNothing();
+   });
+   return this.thread(id,actorId,role);
  }
  async overview(){
    const [u]=await db.select({total:count(),clients:sql<number>`count(*) FILTER (WHERE ${users.role}='client')::int`,cleaners:sql<number>`count(*) FILTER (WHERE ${users.role}='cleaner')::int`}).from(users);
@@ -78,10 +106,12 @@ export class SupportService {
        resolved=true;
      }else if(action==="resolve"){
        if(order.status==="disputed"&&incident.kind!=="review_report")throw new ConflictException("Сначала выберите решение по спорному заказу");
+       const [visit]=await tx.select({id:orderIncidents.id}).from(orderIncidents).where(and(eq(orderIncidents.orderId,order.id),eq(orderIncidents.reason,id),eq(orderIncidents.kind,"reclean_accepted"))).limit(1);if(visit&&order.status!=="completed"&&order.status!=="cancelled")throw new ConflictException("Сначала дождитесь завершения повторной уборки");
        resolved=true;
      }
      await tx.update(orderIncidents).set({supportStatus:resolved?"resolved":"in_review",supportAssignedTo:actorId,supportUpdatedAt:now,...(response?{supportResponse:response}:{}),...(resolved?{supportResolvedAt:now}:{})}).where(eq(orderIncidents.id,id));
      await tx.insert(supportAudit).values({incidentId:id,actorId,action,note:response});
+     if(action!=="claim"&&response){const [message]=await tx.insert(supportMessages).values({incidentId:id,senderId:actorId,senderRole:"admin",body:response,photos:[]}).returning({id:supportMessages.id});const recipients=sharedCase(incident.kind,incident.reason)?[order.userId,incident.cleanerId,incident.actorId]:[incident.actorId];for(const recipient of new Set(recipients))if(recipient&&recipient!==actorId)await tx.insert(notificationOutbox).values({dedupeKey:"support-decision:"+message.id+":"+recipient,recipientId:recipient,orderId:order.id,kind:"support_message",message:"Поддержка обновила обращение CleanGo. Откройте «Мои обращения»."}).onConflictDoNothing();}
      if(incident.reason.startsWith("damage_")&&incident.cleanerId&&incident.cleanerId!==incident.actorId&&action!=="claim")await tx.insert(notificationOutbox).values({dedupeKey:"damage-support:"+id+":"+now.toISOString(),recipientId:incident.cleanerId,orderId:order.id,kind:"damage_support_update",message:"Поддержка обновила претензию по ущербу. Проверьте заказ в истории CleanGo."}).onConflictDoNothing();
      await tx.insert(orderEvents).values({orderId:order.id,actorId,eventType:resolved?"support_case_resolved":"support_case_updated"});
    });

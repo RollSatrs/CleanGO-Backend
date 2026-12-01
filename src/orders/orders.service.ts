@@ -12,7 +12,7 @@ import {testArrivalEnabled,validTestDistance} from "./arrival-test.js";
 import { isSupportCase } from "../support/support-rules.js";
 import { validRating, normalizedReview, matchingRating, reviewReportReasons } from "./review-rules.js";
 import { publicReputation } from "./reputation.js";
-import { allowedException, needsWait, waitElapsed, exceptionReasons, type ExceptionAction, type ExceptionRole } from "./order-exceptions.js";
+import { allowedException, issuePausesOrder, needsWait, waitElapsed, exceptionReasons, type ExceptionAction, type ExceptionRole } from "./order-exceptions.js";
 import { clientHistoryFilter, cleanerHistoryStatuses, type ClientHistorySection } from "./order-history.js";
 import { PricingService } from "../pricing/pricing.service.js";
 import { CreateOrderDto } from "./dto/create-order.dto.js";
@@ -640,6 +640,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         .where(and(eq(orders.id,orderId),eq(orders.userId,clientId),eq(orders.status,"pending_confirmation"))).returning();
       if(!order)throw new ConflictException("Уборка не ожидает подтверждения");
       await tx.insert(orderEvents).values({orderId,actorId:clientId,eventType:"completion_confirmed"});
+      const visits=await tx.select({claim:orderIncidents.reason}).from(orderIncidents).where(and(eq(orderIncidents.orderId,orderId),eq(orderIncidents.kind,"reclean_accepted")));
+      const now=new Date();
+      if(visits.length)await tx.update(orderIncidents).set({supportStatus:"resolved",supportResolvedAt:now,supportUpdatedAt:now}).where(and(eq(orderIncidents.orderId,orderId),inArray(orderIncidents.id,visits.map(v=>v.claim)),inArray(orderIncidents.supportStatus,["open","in_review"])));
       return order;
     });
     return {status:updated.status,clientConfirmedAt:updated.clientConfirmedAt};
@@ -781,7 +784,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         if(order.completionPhotos?.length)await tx.insert(orderIncidents).values({orderId:order.id,actorId:cleanerId,actorRole:"cleaner",cleanerId,kind:"reclean_snapshot",reason:claim.id,previousStatus:"pending_confirmation",photos:order.completionPhotos,comment:"Исходный фотоотчёт перед повторной уборкой"});
         await tx.update(orders).set({status:"accepted",acceptedAt:now,travelMode:null,etaMinutes:null,etaCalculatedAt:null,completionPhotos:null,completionSubmittedAt:null,completionReminderAt:null,completionEscalatedAt:null,completionIssueAt:null}).where(eq(orders.id,order.id));
         await tx.insert(orderEvents).values([{orderId:order.id,actorId:cleanerId,eventType:"reclean_started",createdAt:now},{orderId:order.id,actorId:cleanerId,eventType:"departure_timer_started",createdAt:now}]);
-        await tx.update(orderIncidents).set({supportStatus:"resolved",supportResolvedAt:now,supportUpdatedAt:now}).where(eq(orderIncidents.id,claim.id));
+        await tx.update(orderIncidents).set({supportStatus:"in_review",supportUpdatedAt:now}).where(eq(orderIncidents.id,claim.id));
       }
       await tx.update(orderIncidents).set({kind:accept?"reclean_accepted":"reclean_declined"}).where(eq(orderIncidents.id,requestId));
       await tx.insert(supportAudit).values({incidentId:claim.id,actorId:cleanerId,action:accept?"reclean_accepted":"reclean_declined",note:accept?"Клинер свободен и принял повторную уборку":"Клинер отказался. Требуется новое решение поддержки."});
@@ -882,7 +885,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(typeof photo!=="string"||photo.length>420000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(photo))throw new BadRequestException("Фото: JPEG до 300 КБ");
       const bytes=Buffer.from(photo.slice(23),"base64");if(bytes.length<100||bytes.length>315000||bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw new BadRequestException("Некорректная фотография");
     }
-    if(["other","damage_partial","damage_full","damage_review","arrival_unverified","access_disputed"].includes(reason)&&!comment)throw new BadRequestException("Опишите причину");
+    if(["other","service_question","private_support","damage_partial","damage_full","damage_review","arrival_unverified","access_disputed"].includes(reason)&&!comment)throw new BadRequestException("Опишите причину");
     const result=await db.transaction(async tx=>{
       const [order]=await tx.select().from(orders).where(eq(orders.id,orderId)).for("update");
       if(!order||(role==="client"?order.userId!==actorId:order.cleanerId!==actorId)){
@@ -913,12 +916,13 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
       if(action==="cancel")status="cancelled";
       if(action==="release")status=needsWait(reason)?"disputed":"replacement_pending";
       if(action==="replacement")status="pending";
-      if(action==="issue"&&order.status!=="completed")status="disputed";
+      if(action==="issue"&&issuePausesOrder(order.status,reason))status="disputed";
       if(repeatVisit&&["cancel","release","replacement"].includes(action))status="disputed";
       const detach=!repeatVisit&&(action==="replacement"||(action==="release"&&status==="replacement_pending"));
       const incidentKind=repeatVisit&&["cancel","release","replacement"].includes(action)?"issue":detach?"released":action;
       const needsSupport=(repeatVisit&&status==="disputed")||isSupportCase(incidentKind,reason,order.status);
-      await tx.insert(orderIncidents).values({...(input.requestId?{id:input.requestId}:{}),orderId,actorId,actorRole:role,cleanerId:order.cleanerId,kind:incidentKind,reason:repeatVisit&&["cancel","release","replacement"].includes(action)?"reclean_interrupted":reason,comment:repeatVisit&&["cancel","release","replacement"].includes(action)?("Повторный визит не состоялся: "+reason+". "+(comment??"")).slice(0,1000):comment,photos,previousStatus:order.status,createdAt:now,...(needsSupport?{supportStatus:"open",supportUpdatedAt:now}:{})});
+      const [createdIncident]=await tx.insert(orderIncidents).values({...(input.requestId?{id:input.requestId}:{}),orderId,actorId,actorRole:role,cleanerId:order.cleanerId,kind:incidentKind,reason:repeatVisit&&["cancel","release","replacement"].includes(action)?"reclean_interrupted":reason,comment:repeatVisit&&["cancel","release","replacement"].includes(action)?("Повторный визит не состоялся: "+reason+". "+(comment??"")).slice(0,1000):comment,photos,previousStatus:order.status,createdAt:now,...(needsSupport?{supportStatus:"open",supportUpdatedAt:now}:{})}).returning({id:orderIncidents.id});
+      if(needsSupport&&incidentKind==="issue"&&["quality","other","service_question","reclean_interrupted"].includes(reason)){const recipient=role==="client"?order.cleanerId:order.userId;if(recipient&&recipient!==actorId)await tx.insert(notificationOutbox).values({dedupeKey:"support-open:"+createdIncident.id+":"+recipient,recipientId:recipient,orderId,kind:"support_message",message:"По вашему заказу открыто обращение. Перейдите в раздел «Мои обращения» CleanGo."}).onConflictDoNothing();}
       if(status!==order.status){
         await tx.update(orders).set({status,...(detach?{cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null,matchingStartedAt:now}:{}),...(status==="disputed"?{completionIssueAt:now}:{})}).where(eq(orders.id,orderId));
         await tx.update(orderOffers).set({status:"revoked",respondedAt:now}).where(and(eq(orderOffers.orderId,orderId),eq(orderOffers.status,"offered")));

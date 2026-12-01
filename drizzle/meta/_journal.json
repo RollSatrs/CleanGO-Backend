@@ -120,6 +120,13 @@
       "when": 1795550000004,
       "tag": "0016_notification_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795550000005,
+      "tag": "0017_support_messages",
+      "breakpoints": true
     }
   ]
 }

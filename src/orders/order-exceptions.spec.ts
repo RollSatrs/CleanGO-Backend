@@ -1,5 +1,5 @@
 import {describe,it,expect} from "vitest";
-import {allowedException,needsWait,waitElapsed} from "./order-exceptions.js";
+import {allowedException,needsWait,waitElapsed,issuePausesOrder} from "./order-exceptions.js";
 describe("order exception rules",()=>{
  it("allows client cancellation before work only",()=>{
   for(const status of ["pending","accepted","en_route","arrived","replacement_pending"])expect(allowedException("client",status,"cancel","changed_plans")).toBe(true);
@@ -22,7 +22,7 @@ describe("order exception rules",()=>{
   for(const role of ["client","cleaner"] as const){
    expect(allowedException(role,"in_progress","cancel","changed_plans")).toBe(false);
    expect(allowedException(role,"in_progress","release","illness")).toBe(false);
-   expect(allowedException(role,"in_progress","issue","other")).toBe(false);
+   expect(allowedException(role,"in_progress","issue","other")).toBe(true);
    expect(allowedException(role,"in_progress","issue","unsafe")).toBe(true);
   }
   expect(allowedException("cleaner","arrived","issue","access_disputed")).toBe(true);
@@ -47,3 +47,5 @@ describe("order exception rules",()=>{
   expect(allowedException("cleaner","en_route","wait","client_absent")).toBe(false);
  });
 });
+
+it("only pauses work for serious issues or a rejected final result",()=>{expect(issuePausesOrder("in_progress","quality")).toBe(false);expect(issuePausesOrder("in_progress","service_question")).toBe(false);expect(issuePausesOrder("in_progress","unsafe")).toBe(true);expect(issuePausesOrder("pending_confirmation","quality")).toBe(true);expect(issuePausesOrder("completed","damage_review")).toBe(false);});

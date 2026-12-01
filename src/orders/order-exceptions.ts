@@ -1,12 +1,13 @@
 export const exceptionActions=["cancel","release","replacement","issue","wait"] as const;
 export type ExceptionAction=typeof exceptionActions[number];
 export type ExceptionRole="client"|"cleaner";
-export const exceptionReasons=["changed_plans","wrong_address","cleaner_delay","cleaner_unreachable","client_absent","client_unreachable","unsafe","illness","equipment","quality","damage_partial","damage_full","damage_review","arrival_unverified","access_disputed","other"] as const;
+export const exceptionReasons=["changed_plans","wrong_address","cleaner_delay","cleaner_unreachable","client_absent","client_unreachable","unsafe","illness","equipment","quality","damage_partial","damage_full","damage_review","arrival_unverified","access_disputed","other","service_question","private_support"] as const;
 export const WAIT_MS=10*60_000;
 export function allowedException(role:ExceptionRole,status:string,action:ExceptionAction,reason:string){
   if(reason==="access_disputed")return role==="cleaner"&&status==="arrived"&&action==="issue";
   if(action==="wait"&&reason!=="client_absent")return false;
-  if(status==="in_progress"&&action==="issue"&&!["unsafe","illness","equipment","damage_partial","damage_full","damage_review"].includes(reason))return false;
+  if(status==="in_progress"&&action==="issue"&&!["unsafe","illness","equipment","damage_partial","damage_full","damage_review","quality","other","service_question","private_support"].includes(reason))return false;
+  if(["service_question","private_support"].includes(reason)&&action!=="issue")return false;
   if(["damage_partial","damage_full","damage_review"].includes(reason))return role==="client"&&action==="issue"&&["in_progress","pending_confirmation","completed"].includes(status);
   if(reason==="arrival_unverified")return role==="cleaner"&&action==="issue"&&status==="en_route";
   if(role==="client"&&["client_absent","client_unreachable","illness","equipment"].includes(reason))return false;
@@ -21,3 +22,10 @@ export function allowedException(role:ExceptionRole,status:string,action:Excepti
 }
 export function needsWait(reason:string){return ["client_absent","client_unreachable"].includes(reason);}
 export function waitElapsed(start:Date|null,now:Date){return !!start&&now.getTime()-start.getTime()>=WAIT_MS;}
+
+export function issuePausesOrder(status:string,reason:string){
+ if(status==="completed")return false;
+ if(["service_question","private_support","other"].includes(reason))return false;
+ if(reason==="quality")return status==="pending_confirmation";
+ return true;
+}
