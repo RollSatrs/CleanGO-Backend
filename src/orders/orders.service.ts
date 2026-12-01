@@ -485,6 +485,9 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
     const [event]=await tx.select({createdAt:orderEvents.createdAt}).from(orderEvents).where(and(eq(orderEvents.orderId,id),eq(orderEvents.actorId,cleanerId),eq(orderEvents.eventType,eventType),gte(orderEvents.createdAt,acceptedAt))).orderBy(desc(orderEvents.createdAt)).limit(1);
     return event?.createdAt??null;
   }
+  private async isRecleanVisit(tx:Pick<typeof db,"select">,order:{id:string;cleanerId:string|null;acceptedAt:Date|null}){
+    return !!(order.cleanerId&&await this.lifecycleStart(tx,order.id,order.cleanerId,order.acceptedAt,"reclean_started"));
+  }
   private async meetingAt(tx:Pick<typeof db,"select">,order:{id:string;userId:string|null;cleanerId:string|null;acceptedAt:Date|null},arrival:Date|null){
     if(!order.userId||!order.cleanerId)return null;
     return this.lifecycleStart(tx,order.id,order.userId,arrival??order.acceptedAt,"client_met_cleaner");
@@ -544,6 +547,13 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         const started=event.createdAt,current=new Date(),limit=departure?DEPARTURE_MS:MAX_WAIT_MS;
         if(!departure&&await this.meetingAt(tx,o,started))return;
         if(deadlineReached(started,limit,current)){
+          if(await this.isRecleanVisit(tx,o)){
+            await tx.update(orders).set({status:"disputed",completionIssueAt:current}).where(eq(orders.id,id));
+            await tx.insert(orderIncidents).values({orderId:id,actorId:o.cleanerId,actorRole:"cleaner",cleanerId:o.cleanerId,kind:"issue",reason:"reclean_interrupted",previousStatus:o.status,comment:departure?"Клинер не подтвердил выезд на повторную уборку":"Встреча для повторной уборки не подтверждена за 30 минут",supportStatus:"open",supportUpdatedAt:current});
+            await tx.insert(orderEvents).values({orderId:id,eventType:"reclean_interrupted"});
+            for(const recipient of [o.userId,o.cleanerId])if(recipient)await tx.insert(notificationOutbox).values({dedupeKey:"reclean-timeout:"+event.id+":"+recipient,recipientId:recipient,orderId:id,kind:"reclean_interrupted",message:"Повторная уборка не состоялась. Заказ передан поддержке для согласования дальнейшего решения. Нового платного заказа нет."}).onConflictDoNothing();
+            return;
+          }
           if(departure){
             await tx.update(orders).set({status:"replacement_pending",cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null}).where(eq(orders.id,id));
             await tx.update(orderOffers).set({status:"released",respondedAt:current}).where(and(eq(orderOffers.orderId,id),eq(orderOffers.cleanerId,o.cleanerId),eq(orderOffers.status,"accepted")));
@@ -898,14 +908,16 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         if(action==="wait"&&wait)return {status:order.status,waitStartedAt:wait.createdAt,duplicate:true,clientId:null,cleanerId:null};
         if(action!=="wait"&&(order.status!=="arrived"||!waitElapsed(wait?.createdAt??null,now)))throw new ConflictException("Сначала запустите ожидание на 10 минут");
       }
+      const repeatVisit=await this.isRecleanVisit(tx,order);
       let status=order.status;
       if(action==="cancel")status="cancelled";
       if(action==="release")status=needsWait(reason)?"disputed":"replacement_pending";
       if(action==="replacement")status="pending";
       if(action==="issue"&&order.status!=="completed")status="disputed";
-      const detach=action==="replacement"||(action==="release"&&status==="replacement_pending");
-      const incidentKind=detach?"released":action;
-      const needsSupport=isSupportCase(incidentKind,reason,order.status);
+      if(repeatVisit&&["cancel","release","replacement"].includes(action))status="disputed";
+      const detach=!repeatVisit&&(action==="replacement"||(action==="release"&&status==="replacement_pending"));
+      const incidentKind=repeatVisit&&["cancel","release","replacement"].includes(action)?"issue":detach?"released":action;
+      const needsSupport=(repeatVisit&&status==="disputed")||isSupportCase(incidentKind,reason,order.status);
       await tx.insert(orderIncidents).values({...(input.requestId?{id:input.requestId}:{}),orderId,actorId,actorRole:role,cleanerId:order.cleanerId,kind:incidentKind,reason,comment,photos,previousStatus:order.status,createdAt:now,...(needsSupport?{supportStatus:"open",supportUpdatedAt:now}:{})});
       if(status!==order.status){
         await tx.update(orders).set({status,...(detach?{cleanerId:null,acceptedAt:null,travelMode:null,etaMinutes:null,etaCalculatedAt:null,matchingStartedAt:now}:{}),...(status==="disputed"?{completionIssueAt:now}:{})}).where(eq(orders.id,orderId));
@@ -913,7 +925,7 @@ export class OrdersService implements OnModuleInit, OnModuleDestroy {
         if(detach&&order.cleanerId)await tx.update(orderOffers).set({status:"released",respondedAt:now}).where(and(eq(orderOffers.orderId,orderId),eq(orderOffers.cleanerId,order.cleanerId),eq(orderOffers.status,"accepted")));
         if(detach||status==="cancelled"||status==="disputed")await tx.insert(orderEvents).values({orderId,actorId,eventType:"trip_location_off"});
       }
-      await tx.insert(orderEvents).values({orderId,actorId,eventType:action==="wait"?"client_wait_started":status==="cancelled"?"order_cancelled":status==="replacement_pending"?"cleaner_released":action==="replacement"?"replacement_started":"order_issue_reported"});
+      await tx.insert(orderEvents).values({orderId,actorId,eventType:action==="wait"?"client_wait_started":status==="disputed"?"order_issue_reported":status==="cancelled"?"order_cancelled":status==="replacement_pending"?"cleaner_released":action==="replacement"?"replacement_started":"order_issue_reported"});
       return {status,waitStartedAt:action==="wait"?now:undefined,duplicate:false,clientId:order.userId,cleanerId:order.cleanerId};
     });
     if(!result.duplicate&&action!=="wait"){
